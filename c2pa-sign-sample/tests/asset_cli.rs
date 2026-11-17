@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use asset_io::{HandlerRegistry, ItemKind, NullSink, Updates};
+use asset_io::{HandlerRegistry, ItemKind, NullSink, Structure, Updates};
 use c2pa_assertions::{Assertion, DataHash, HashRange};
 use c2pa_cbor::cose::CoseSign1;
 use c2pa_sign_sample::{TestSigner, asset};
@@ -163,6 +163,20 @@ fn sign_validate_dump_and_append_across_container_families() {
 }
 
 #[test]
+fn content_detection_takes_precedence_over_the_extension() {
+    let directory = tempfile::tempdir().unwrap();
+    for extension in ["png", "unknown"] {
+        let input = directory.path().join(format!("input.{extension}"));
+        let output = directory.path().join(format!("signed.{extension}"));
+        fs::write(&input, [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+        let (_, structure) = asset::open(&input).unwrap();
+        assert_eq!(structure.container_id(), "jpeg");
+        sign(&input, &output);
+        assert!(validate(&output).contains("active c2pa.hash.boxes binding"));
+    }
+}
+
+#[test]
 fn detects_asset_signature_and_assertion_tampering() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input.svg");
@@ -218,7 +232,7 @@ fn detects_asset_signature_and_assertion_tampering() {
             .write(true)
             .open(&signed)
             .unwrap();
-        let item = structure.require_item(ItemKind::Jumbf).unwrap();
+        let item = structure.require_item(ItemKind::C2pa).unwrap();
         structure.patch_exact(&mut file, item, &bytes).unwrap();
         failure(
             cli(&["validate".as_ref(), signed.as_os_str()]),
@@ -252,7 +266,7 @@ fn rejects_overbroad_exclusions_even_with_a_valid_signature() {
         .write(
             &mut source,
             &mut fs::File::create(&signed).unwrap(),
-            &Updates::new().set_jumbf(bytes),
+            &Updates::new().set_c2pa(bytes),
             &mut NullSink,
         )
         .unwrap();
@@ -306,12 +320,12 @@ fn appending_a_large_store_handles_multipart_jpeg_transport() {
         .write(
             &mut file,
             &mut fs::File::create(&existing).unwrap(),
-            &Updates::new().set_jumbf(bytes),
+            &Updates::new().set_c2pa(bytes),
             &mut NullSink,
         )
         .unwrap();
     let (mut file, structure) = asset::open(&existing).unwrap();
-    let item = structure.require_item(ItemKind::Jumbf).unwrap();
+    let item = structure.require_item(ItemKind::C2pa).unwrap();
     assert!(item.extent_count() > 1);
     let previous = asset::read_store(&structure, &mut file).unwrap();
     sign(&existing, &output);
@@ -345,15 +359,15 @@ fn riff_excludes_chunk_header_and_payload_but_hashes_alignment_padding() {
         .write(
             &mut file,
             &mut fs::File::create(&output).unwrap(),
-            &Updates::new().set_jumbf(bytes.clone()),
+            &Updates::new().set_c2pa(bytes.clone()),
             &mut NullSink,
         )
         .unwrap();
     let mut file = fs::File::open(&output).unwrap();
-    let ranges = asset::exclusions(&written, &mut file).unwrap();
+    let ranges = asset::exclusions(&written).unwrap();
     assert_eq!(ranges.len(), 1);
     assert_eq!(ranges[0].length, bytes.len() as u64 + 8);
-    let item = written.require_item(ItemKind::Jumbf).unwrap();
+    let item = written.require_item(ItemKind::C2pa).unwrap();
     let segment = written
         .segment(item.extents().next().unwrap().segment())
         .unwrap();
@@ -405,17 +419,18 @@ fn failures_never_overwrite_existing_files_or_publish_partial_output() {
     let bmff = directory.path().join("input.mp4");
     fs::write(&bmff, b"\0\0\0\x18ftypisom\0\0\0\0isommp42").unwrap();
     fs::remove_file(asset::ca_path(&output)).unwrap();
-    failure(
-        cli(&[
+    for flags in [&[][..], &["--data-hash"][..]] {
+        let mut args = vec![
             "sign".as_ref(),
             bmff.as_os_str(),
             "-o".as_ref(),
             output.as_os_str(),
-        ]),
-        "not implemented",
-    );
-    assert!(!output.exists());
-    assert!(!asset::ca_path(&output).exists());
+        ];
+        args.extend(flags.iter().map(std::ffi::OsStr::new));
+        failure(cli(&args), "not implemented");
+        assert!(!output.exists());
+        assert!(!asset::ca_path(&output).exists());
+    }
     failure(
         cli(&["dump".as_ref(), input.as_os_str()]),
         "no C2PA manifest store",
@@ -428,15 +443,13 @@ fn failures_never_overwrite_existing_files_or_publish_partial_output() {
         .build_store(&DataHash::new("sha256", vec![0; 32]), None)
         .unwrap();
     let mut source = fs::File::open(&bmff).unwrap();
-    let structure = HandlerRegistry::builtin()
-        .parse_detect(&mut source)
-        .unwrap();
+    let structure = Structure::parse(&HandlerRegistry::builtin(), &mut source, None).unwrap();
     let mut destination = fs::File::create(&output).unwrap();
     structure
         .write(
             &mut source,
             &mut destination,
-            &Updates::new().set_jumbf(bytes),
+            &Updates::new().set_c2pa(bytes),
             &mut NullSink,
         )
         .unwrap();

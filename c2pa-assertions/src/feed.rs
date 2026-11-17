@@ -43,6 +43,28 @@ pub trait Feed {
     /// Feed bytes of the asset starting at [`need`](Self::need)`().offset`, and
     /// return how many were used: at most `need().len`, and nothing once done.
     fn feed(&mut self, data: &[u8]) -> usize;
+
+    /// Offer `data`, the asset's bytes from `offset` on, as they stream past in
+    /// file order (while the asset is written or downloaded): the task takes what
+    /// it needs and skips the rest. Offer runs in increasing offset order. Bytes
+    /// the task needed that went past unoffered leave it incomplete.
+    fn feed_at(&mut self, offset: u64, mut data: &[u8]) {
+        let mut at = offset;
+        while let Some(need) = self.need() {
+            let Some(skip) = need.offset.checked_sub(at) else {
+                return;
+            };
+            let Some(rest) = usize::try_from(skip).ok().and_then(|skip| data.get(skip..)) else {
+                return;
+            };
+            let used = self.feed(rest);
+            if used == 0 {
+                return;
+            }
+            data = &rest[used..];
+            at = need.offset + used as u64;
+        }
+    }
 }
 
 /// The digest of byte ranges of an asset, hashed in order as one stream.

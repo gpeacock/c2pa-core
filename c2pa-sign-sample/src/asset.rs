@@ -4,14 +4,15 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use asset_io::{C2paBox, C2paHash, HandlerRegistry, NullSink, Structure, Updates};
+use asset_io::{BoxInfo, Chunk, HandlerRegistry, Item, Structure, Updates};
 use c2pa_assertions::{
-    Assertion, AssetBox, BoxHash, DataHash, HashRange, RangeDigest, feed_reader,
+    Assertion, AssetBox, BoxHash, BoxHashTask, DataHash, Feed, HashRange, Need, RangeDigest,
+    feed_reader,
 };
 use c2pa_store::ManifestStore;
 use tempfile::NamedTempFile;
 
-use crate::{Result, TestSigner};
+use crate::{Result, TestSigner, validation};
 
 /// The hash algorithm for new bindings.
 const ALG: &str = "sha256";
@@ -19,13 +20,9 @@ const ALG: &str = "sha256";
 pub fn open(path: &Path) -> Result<(File, Structure)> {
     let mut file = File::open(path)?;
     let registry = HandlerRegistry::builtin();
-    // Text formats and raw sidecars do not all implement content detection.
     let extension = path.extension().and_then(|extension| extension.to_str());
-    let structure = match extension.filter(|extension| registry.handler(extension).is_some()) {
-        Some(extension) => registry.parse(extension, &mut file),
-        None => registry.parse_detect(&mut file),
-    }
-    .map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let structure = Structure::parse(&registry, &mut file, extension)
+        .map_err(|e| format!("parse {}: {e}", path.display()))?;
     Ok((file, structure))
 }
 
@@ -39,10 +36,15 @@ pub fn read_store(structure: &Structure, file: &mut File) -> Result<Vec<u8>> {
 
 /// The C2PA data-hash exclusions of the embedded manifest store, as the container
 /// defines them. Containers without data-hash embedding rules are reported here.
-pub fn exclusions(structure: &Structure, file: &mut File) -> Result<Vec<HashRange>> {
-    let Some(item) = structure.c2pa_item(file)? else {
-        return Ok(Vec::new());
-    };
+pub fn exclusions(structure: &Structure) -> Result<Vec<HashRange>> {
+    match structure.c2pa_item()? {
+        Some(item) => exclusions_of(structure, item),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// [`exclusions`] for the store's `item`. Reads nothing.
+pub fn exclusions_of(structure: &Structure, item: &Item) -> Result<Vec<HashRange>> {
     let ranges = structure.c2pa_data_hash_exclusions(item).map_err(
         |e| -> Box<dyn std::error::Error + Send + Sync> {
             match e {
@@ -89,8 +91,7 @@ fn temporary_for(path: &Path) -> Result<NamedTempFile> {
 /// Which hard binding [`sign`] uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BindingChoice {
-    /// The binding asset-io recommends for the container: a box hash where the
-    /// container has meaningful boxes, else a data hash.
+    /// A box hash for JPEG, PNG and RIFF, or a data hash for SVG.
     #[default]
     Recommended,
     /// A data hash, where the container allows one.
@@ -108,23 +109,23 @@ enum Binding {
 
 impl Binding {
     /// A placeholder sized for the planned output.
-    fn placeholder(kind: C2paHash, planned: &Structure, source: &mut File) -> Result<Self> {
+    fn placeholder(kind: BindingChoice, planned: &Structure) -> Result<Self> {
         Ok(match kind {
-            C2paHash::Data => {
-                let exclusions = exclusions(planned, source)?.len();
+            BindingChoice::Data => {
+                let exclusions = exclusions(planned)?.len();
                 let binding = DataHash::placeholder(ALG, exclusions).ok_or("unsupported hash")?;
                 Self::Data {
                     binding,
                     exclusions,
                 }
             }
-            C2paHash::Box => {
-                let boxes = planned.c2pa_boxes(source)?;
-                let binding = BoxHash::placeholder(ALG, boxes.iter().map(|b| b.name.as_ref()))
+            BindingChoice::Recommended => {
+                let boxes = planned.c2pa_boxes()?;
+                let boxes = asset_boxes(&boxes)?;
+                let binding = BoxHash::placeholder(ALG, boxes.iter().map(|b| b.name))
                     .ok_or("unsupported hash")?;
                 Self::Boxes(binding)
             }
-            kind => return Err(format!("{kind:?} hard bindings are not implemented").into()),
         })
     }
 
@@ -135,101 +136,151 @@ impl Binding {
         }
     }
 
-    /// Fill in the real values from the written asset; the binding keeps its size.
-    fn fill(&mut self, written: &Structure, file: &mut File) -> Result<()> {
-        match self {
-            Self::Data {
-                binding,
-                exclusions: count,
-            } => {
-                let ranges = exclusions(written, file)?;
-                if ranges.len() != *count {
+    /// The hashing that fills in this binding for the output `written` describes,
+    /// whose store is `store`: built from the planned layout, before a byte of
+    /// the output exists, so it can be fed as the output is written.
+    fn task(&self, written: &Structure, store: &Item) -> Result<FillTask> {
+        let total = written.total_size();
+        Ok(match self {
+            Self::Data { exclusions, .. } => {
+                let ranges = exclusions_of(written, store)?;
+                if ranges.len() != *exclusions {
                     return Err("exclusion count changed with the reserved store size".into());
                 }
-                let hash = hash_asset(file, written.total_size(), ALG, &ranges)?;
-                binding.update(ranges, hash)?;
+                let digest = RangeDigest::excluding(ALG, total, &ranges)?;
+                FillTask::Data(ranges, Box::new(digest))
             }
             Self::Boxes(binding) => {
-                let boxes = written.c2pa_boxes(file)?;
-                binding.update(file, &asset_boxes(&boxes), Some(ALG))?;
+                let boxes = written.complete_boxes(Some((store, "C2PA")), "c2pa.after")?;
+                FillTask::Boxes(binding.task(total, &asset_boxes(&boxes)?, Some(ALG))?)
             }
+        })
+    }
+
+    /// Fill in the real values from a fully fed [`task`](Self::task); the binding
+    /// keeps its size.
+    fn fill(&mut self, task: FillTask) -> Result<()> {
+        match (self, task) {
+            (Self::Data { binding, .. }, FillTask::Data(ranges, digest)) => {
+                let hash = digest.finish().ok_or("output hash is incomplete")?;
+                binding.update(ranges, hash)?;
+            }
+            (Self::Boxes(binding), FillTask::Boxes(task)) => binding.apply(task)?,
+            _ => return Err("fill task does not match the binding".into()),
         }
         Ok(())
     }
 }
 
+/// The hashing a [`Binding`] is filled in from, and for a data hash the ranges
+/// it excludes.
+enum FillTask {
+    Data(Vec<HashRange>, Box<RangeDigest>),
+    Boxes(BoxHashTask),
+}
+
+impl Feed for FillTask {
+    fn need(&self) -> Option<Need> {
+        match self {
+            Self::Data(_, task) => task.need(),
+            Self::Boxes(task) => task.need(),
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) -> usize {
+        match self {
+            Self::Data(_, task) => task.feed(data),
+            Self::Boxes(task) => task.feed(data),
+        }
+    }
+}
+
 /// asset-io's boxes, with the metadata they hold, as a box hash takes them.
-pub fn asset_boxes(boxes: &[C2paBox]) -> Vec<AssetBox<'_>> {
+pub fn asset_boxes(boxes: &[BoxInfo]) -> Result<Vec<AssetBox<'_>>> {
     let range = |r: asset_io::ByteRange| HashRange {
         start: r.offset(),
         length: r.len(),
     };
     boxes
         .iter()
-        .map(|b| AssetBox {
-            name: &b.name,
-            range: range(b.range),
-            metadata: b.metadata.iter().copied().map(range).collect(),
+        .map(|b| {
+            Ok(AssetBox {
+                name: b.name.as_deref().ok_or("box hash requires named boxes")?,
+                range: range(b.range),
+                metadata: b.metadata.iter().copied().map(range).collect(),
+            })
         })
         .collect()
 }
 
 /// Preserve existing manifests and append a freshly signed test manifest.
-/// Publish only after re-reading and verifying the final output.
+///
+/// The source is parsed once. The output is never parsed: its layout is the write
+/// plan's, and its hard binding is hashed from the bytes as they are written.
+/// Publish only after the signed store verifies and reads back from the output.
 pub fn sign(input: &Path, output: &Path, choice: BindingChoice) -> Result<()> {
     let ca = ca_path(output);
     if output.try_exists()? || ca.try_exists()? {
         return Err("output or CA file already exists; choose a new output path".into());
     }
     let (mut source, structure) = open(input)?;
-    // asset-io says which hard binding the container calls for; the caller may
-    // choose a data hash instead of a box hash.
-    let kind = match (structure.c2pa_hash(), choice) {
-        (Some(C2paHash::Box), BindingChoice::Data) => C2paHash::Data,
-        (Some(kind @ (C2paHash::Box | C2paHash::Data)), _) => kind,
-        (kind, _) => {
+    // The released container API reports geometry, not a binding recommendation.
+    let kind = match structure.container_id() {
+        "jpeg" | "png" | "riff" => choice,
+        "svg" => BindingChoice::Data,
+        _ => {
             return Err(format!(
-                "{}: embedded signing with a {kind:?} hard binding is not implemented; \
-                 dump is supported",
+                "{}: embedded signing is not implemented; dump is supported",
                 structure.container_id()
             )
             .into());
         }
     };
-    let previous = if structure.c2pa_item(&mut source)?.is_some() {
-        Some(read_store(&structure, &mut source)?)
-    } else {
-        None
-    };
+    let previous = structure.c2pa_store(&mut source)?;
+    if let Some(previous) = &previous {
+        ManifestStore::parse(previous)?;
+    }
     let signer = TestSigner::new()?;
     // Plan the placement once, so the binding can size a placeholder that its
     // real values fit into: a data hash needs the number of exclusions, a box
     // hash the names of the boxes.
     let probe = DataHash::placeholder(ALG, 0).ok_or("unsupported hash algorithm")?;
     let probe = signer.build_store(&probe, previous.as_deref())?;
-    let planned = structure.plan(&mut source, &Updates::new().set_jumbf(probe))?;
-    let mut binding = Binding::placeholder(kind, &planned, &mut source)?;
+    let planned = structure.plan(&mut source, &Updates::new().set_c2pa(probe))?;
+    let mut binding = Binding::placeholder(kind, &planned)?;
     let mut manifest = signer.placeholder(binding.assertion(), previous.as_deref())?;
+
+    // Plan the real write. The planned structure is the output's layout, so the
+    // binding's hashing is set up before writing and fed as each byte is written.
+    let updates = Updates::new().set_c2pa(manifest.store.clone());
+    let plan = structure.write_plan(&mut source, &updates)?;
+    let mut fill = {
+        let written = plan.structure();
+        // A planned structure carries its store's type: finding it reads nothing.
+        let store = written.c2pa_item()?.ok_or("planned store is missing")?;
+        binding.task(written, store)?
+    };
     let mut temporary = temporary_for(output)?;
-    structure.write(
-        &mut source,
-        temporary.as_file_mut(),
-        &Updates::new().set_jumbf(manifest.store.clone()),
-        &mut NullSink,
-    )?;
-    let written = structure.handler().clone().parse(temporary.as_file_mut())?;
+    let mut sink = |chunk: Chunk<'_>| {
+        fill.feed_at(chunk.offset, chunk.data);
+        Ok(())
+    };
+    plan.execute(&mut source, temporary.as_file_mut(), &mut sink)?;
+    let written = plan.into_structure();
+
     // The binding fills itself in at its placeholder's size; the store and claim
     // are then updated in place around it.
-    binding.fill(&written, temporary.as_file_mut())?;
+    binding.fill(fill)?;
     signer.complete(&mut manifest, binding.assertion())?;
-    let item = written
-        .c2pa_item(temporary.as_file_mut())?
-        .ok_or("written store is missing")?;
+    let item = written.c2pa_item()?.ok_or("written store is missing")?;
     written.patch_exact(temporary.as_file_mut(), item, &manifest.store)?;
 
-    let reparsed = written.handler().clone().parse(temporary.as_file_mut())?;
-    let final_store = read_store(&reparsed, temporary.as_file_mut())?;
-    crate::validation::validate(&final_store, temporary.as_file_mut(), &reparsed, true)?;
+    // The binding was hashed from the bytes written; check the signed store, and
+    // that it is what the output now holds.
+    validation::check_store(&manifest.store)?;
+    if written.read_content(temporary.as_file_mut(), item)? != manifest.store {
+        return Err("signed store did not read back from the output".into());
+    }
     temporary.as_file_mut().sync_all()?;
 
     let mut ca_temp = temporary_for(&ca)?;

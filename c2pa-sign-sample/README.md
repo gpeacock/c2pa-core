@@ -3,9 +3,7 @@
 This package demonstrates `c2pa-claim` and `c2pa-store` with
 [`asset-io`](https://github.com/gpeacock/asset-io). File-format code stays in
 asset-io; the core crates do not gain filesystem or container dependencies.
-This checkout temporarily uses the sibling `../asset-io` repository while its
-handler-owned `Structure::c2pa_data_hash_exclusions` API is developed. Restore a
-pinned Git revision containing that API before publishing.
+The sample uses the released `asset-io` 0.6.0 crate from crates.io.
 
 **Local experiments only:** every signing invocation generates a fresh Ed25519
 key and CA/end-entity certificate chain. The private key is discarded. The CA
@@ -33,16 +31,32 @@ cargo run -p c2pa-sign-sample --bin c2pa-asset -- sign photo.jpg -o data.jpg --d
 cargo run -p c2pa-sign-sample --bin c2pa-asset -- validate manifest.c2pa --asset photo.jpg
 ```
 
+### Async validation (optional `tokio` feature)
+
+Validation is one sans-I/O task (`validation::validate_async`): parsing,
+finding the store, checking it, and hashing the active binding, with every read
+answered by its driver. The blocking CLI runs it over a file; with the `tokio`
+feature, `c2pa_sign_sample::tokio::validate` runs it over any tokio
+`AsyncRead + AsyncSeek` through asset-io's tokio adapter. Without the feature,
+nothing depends on tokio.
+
+```sh
+cargo run -p c2pa-sign-sample --example tokio_validate --features tokio -- signed.jpg data.svg
+```
+
 `sign` writes the asset and `signed.jpg.ca.pem`. Neither output may already
-exist, and the input is never overwritten. Output files are published only
-after the patched asset has been parsed and its integrity checks pass.
+exist, and the input is never overwritten. The source is parsed once and
+the output is never parsed: its layout comes from asset-io's write plan, and
+its hard binding is hashed from the bytes as they are written. Output files
+are published only after the signed store verifies (signatures and assertion
+hashes) and reads back from the patched output.
 Use an output extension appropriate to the input container: signing does not
-convert media formats. Known extensions select a handler; unknown extensions
-use content detection, which not all handlers implement.
+convert media formats. Content detection takes precedence; the extension is a
+fallback for formats that cannot be detected.
 
 ### Format coverage
 
-All container features in the pinned asset-io revision are enabled:
+All container features in asset-io 0.6.0 are enabled:
 
 | Container family | Dump | Embedded test signing and active hard-binding validation |
 |---|---|---|
@@ -54,7 +68,8 @@ All container features in the pinned asset-io revision are enabled:
 | PDF | yes | not implemented |
 | Raw C2PA | yes | detached data-hash validation with `--asset`; not an asset to embed into |
 
-TIFF is not included in the pinned upstream revision. Unsupported bindings
+Other enabled containers (including TIFF, GIF and ID3) can be inspected, but
+embedded signing is not implemented by this sample. Unsupported bindings
 and signature algorithms fail explicitly; dumping does not require the
 signature or binding to be supported. The store is located with asset-io's
 `Structure::c2pa_store`, which selects the C2PA superbox type, ignoring
@@ -91,13 +106,12 @@ ingredient assertions linking the history.
 
 ### Signing flow
 
-Responsibilities are split so no container knowledge reaches the client:
+Responsibilities are split between container geometry and signing policy:
 
-- asset-io says which hard binding the container calls for
-  (`Structure::c2pa_hash`): a box hash where every element has a box name, a
-  data hash for containers without meaningful boxes (SVG), and a BMFF hash for
-  ISO BMFF, which fails explicitly here. The caller may choose a data hash
-  instead of a box hash. asset-io also finds the store (`c2pa_item`), lists the
+- The sample chooses a box hash for JPEG, PNG and RIFF, and a data hash for
+  SVG. Other containers fail explicitly when signing; ISO BMFF needs a BMFF
+  hash, which is not implemented here. The caller may choose a data hash
+  instead of a box hash. asset-io finds the store (`c2pa_item`), lists the
   boxes (`c2pa_boxes`, with the store as one `C2PA` box and trailing data as
   `c2pa.after`) and gives the data-hash exclusions
   (`c2pa_data_hash_exclusions`).

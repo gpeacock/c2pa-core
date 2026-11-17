@@ -2,8 +2,12 @@
 
 use std::fs::File;
 
-use asset_io::Structure;
-use c2pa_assertions::{Assertion, BoxHash, DataHash, feed_reader};
+use asset_io::io::Io;
+use asset_io::task::Task;
+use asset_io::{HandlerRegistry, Item, Structure};
+use c2pa_assertions::{
+    Assertion, BoxHash, BoxHashTask, DataHash, Feed, Need, RangeDigest, feed_reader,
+};
 use c2pa_cbor::Value;
 use c2pa_cbor::cose::{CoseSign1, Label};
 use c2pa_claim::HashedUri;
@@ -116,15 +120,161 @@ fn verify_signature(bytes: &[u8], claim: &[u8]) -> Result<()> {
 }
 
 /// Verify structure, all claims' assertion references and Ed25519 signatures,
-/// then the active manifest's data hash against the current asset.
+/// then the active manifest's hard binding against the current asset.
 /// Historical manifests' asset hashes describe older versions, not this file.
 /// Certificate paths, trust, revocation, timestamps and ingredients are NOT verified.
+///
+/// A blocking driver for the sans-I/O steps: [`check_store`], then
+/// [`Checked::binding_task`] fed from `file`, then [`Checked::finish`].
 pub fn validate(
     bytes: &[u8],
     file: &mut File,
     structure: &Structure,
     embedded: bool,
 ) -> Result<ValidationReport> {
+    let checked = check_store(bytes)?;
+    let store = if embedded {
+        structure.c2pa_item()?
+    } else {
+        None
+    };
+    let mut task = checked.binding_task(structure, store, embedded)?;
+    feed_reader(&mut task, file)?;
+    checked.finish(task)
+}
+
+/// Validate an asset with an embedded manifest store, reading it through `io`:
+/// parse it as `format`, or as the format its content shows when `None`, find
+/// and check the store, then hash the active binding's coverage.
+/// Run it in an asset-io [`Task`], and the caller answers every read, however it
+/// likes: [`Task::run`] over a file, an `async` driver, a memory map.
+pub async fn validate_async(io: &mut Io, format: Option<&str>) -> Result<ValidationReport> {
+    let registry = HandlerRegistry::builtin();
+    let structure = Structure::parse_async(&registry, io, format).await?;
+    let item = structure.c2pa_item()?;
+    let bytes = structure
+        .c2pa_store_async(io)
+        .await?
+        .ok_or("no C2PA manifest store")?;
+    let checked = check_store(&bytes)?;
+    let mut task = checked.binding_task(&structure, item, true)?;
+    feed_async(&mut task, io).await?;
+    checked.finish(task)
+}
+
+/// Feed `task` the bytes it needs through `io`, hashing each window the caller's
+/// read filled in place.
+pub async fn feed_async(task: &mut (impl Feed + ?Sized), io: &mut Io) -> Result<()> {
+    const WINDOW: usize = 256 * 1024;
+    while let Some(need) = task.need() {
+        let want = usize::try_from(need.len).unwrap_or(usize::MAX).min(WINDOW);
+        let bytes = io.fetch_with(need.offset, 1, want).await?;
+        task.feed(&bytes[..bytes.len().min(want)]);
+    }
+    Ok(())
+}
+
+/// [`validate_async`] over an asset held in memory.
+pub fn validate_in_memory(data: &[u8], format: &str) -> Result<ValidationReport> {
+    Task::new(data.len() as u64, |mut io| async move {
+        Ok(validate_async(&mut io, Some(format)).await)
+    })
+    .run(&mut std::io::Cursor::new(data))?
+}
+
+/// A manifest store whose claims, assertion references and signatures have been
+/// checked in memory. What is left is its active hard binding against the asset.
+pub struct Checked {
+    report: ValidationReport,
+    binding: ActiveBinding,
+    default_alg: Option<String>,
+}
+
+/// Hashing the active hard binding's coverage of the asset; feed it the bytes it
+/// asks for.
+pub enum BindingTask {
+    Data(Box<RangeDigest>),
+    Boxes(BoxHashTask),
+}
+
+impl Feed for BindingTask {
+    fn need(&self) -> Option<Need> {
+        match self {
+            Self::Data(task) => task.need(),
+            Self::Boxes(task) => task.need(),
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) -> usize {
+        match self {
+            Self::Data(task) => task.feed(data),
+            Self::Boxes(task) => task.feed(data),
+        }
+    }
+}
+
+impl Checked {
+    /// The hashing the active binding calls for in the asset `structure`
+    /// describes. `store` is its embedded manifest store's item, from
+    /// [`Structure::c2pa_item`], when `embedded`.
+    /// Reads nothing.
+    pub fn binding_task(
+        &self,
+        structure: &Structure,
+        store: Option<&Item>,
+        embedded: bool,
+    ) -> Result<BindingTask> {
+        let total = structure.total_size();
+        let alg = self.default_alg.as_deref();
+        Ok(match &self.binding {
+            ActiveBinding::Boxes(binding) => {
+                if !embedded {
+                    return Err(
+                        "a box hash binds an embedded manifest; detached validation needs a data hash"
+                            .into(),
+                    );
+                }
+                let boxes =
+                    structure.complete_boxes(store.map(|item| (item, "C2PA")), "c2pa.after")?;
+                BindingTask::Boxes(binding.task(total, &asset::asset_boxes(&boxes)?, alg)?)
+            }
+            ActiveBinding::Data(binding) => {
+                let expected = match store {
+                    Some(item) => asset::exclusions_of(structure, item)?,
+                    None => Vec::new(),
+                };
+                if binding.exclusions.as_deref().unwrap_or_default() != expected {
+                    return Err(
+                        "data-hash exclusions differ from the supported container's manifest ranges"
+                            .into(),
+                    );
+                }
+                BindingTask::Data(Box::new(binding.task(total, alg)?))
+            }
+        })
+    }
+
+    /// Check a fully fed [`binding_task`](Self::binding_task).
+    pub fn finish(mut self, task: BindingTask) -> Result<ValidationReport> {
+        match (&self.binding, task) {
+            (ActiveBinding::Data(binding), BindingTask::Data(task)) => {
+                binding.check(*task)?;
+                self.report.binding = DataHash::LABEL;
+            }
+            (ActiveBinding::Boxes(binding), BindingTask::Boxes(task)) => {
+                self.report.additional_exclusions = binding.check(task)?.additional_exclusions;
+                self.report.binding = BoxHash::LABEL;
+            }
+            _ => return Err("binding task does not match the active binding".into()),
+        }
+        Ok(self.report)
+    }
+}
+
+/// Check the manifest store `bytes` in memory: label consistency, every claim's
+/// signature and assertion references, and that the active manifest has one
+/// supported hard binding.
+pub fn check_store(bytes: &[u8]) -> Result<Checked> {
     let store = ManifestStore::parse(bytes)?;
     store.verify_label_consistency()?;
     let manifests: Vec<_> = store.manifests().collect();
@@ -206,39 +356,11 @@ pub fn validate(
     let (binding, default_alg) = active_binding.ok_or(
         "active manifest has no supported, signed c2pa.hash.data or c2pa.hash.boxes binding",
     )?;
-    let binding = match binding {
-        ActiveBinding::Data(binding) => binding,
-        ActiveBinding::Boxes(binding) => {
-            if !embedded {
-                return Err(
-                    "a box hash binds an embedded manifest; detached validation needs a data hash"
-                        .into(),
-                );
-            }
-            let boxes = structure.c2pa_boxes(file)?;
-            let found =
-                binding.verify(file, &asset::asset_boxes(&boxes), default_alg.as_deref())?;
-            report.additional_exclusions = found.additional_exclusions;
-            report.binding = BoxHash::LABEL;
-            return Ok(report);
-        }
-    };
-    report.binding = DataHash::LABEL;
-    let expected = if embedded {
-        asset::exclusions(structure, file)?
-    } else {
-        Vec::new()
-    };
-    let ranges = binding.exclusions.as_deref().unwrap_or_default();
-    if ranges != expected {
-        return Err(
-            "data-hash exclusions differ from the supported container's manifest ranges".into(),
-        );
-    }
-    let mut task = binding.task(structure.total_size(), default_alg.as_deref())?;
-    feed_reader(&mut task, file)?;
-    binding.check(task)?;
-    Ok(report)
+    Ok(Checked {
+        report,
+        binding,
+        default_alg,
+    })
 }
 
 #[cfg(test)]

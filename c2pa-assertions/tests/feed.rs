@@ -186,3 +186,31 @@ fn box_hash_structure_fails_before_any_byte_is_read() {
     let err = binding.task(10, &boxes(), None).unwrap_err();
     assert_eq!(err.code(), Some("assertion.boxesHash.malformed"));
 }
+
+#[test]
+fn bytes_streaming_past_feed_what_is_needed() {
+    let want = digest("sha256", b"\xff\xd8scan-data!\xff\xd9").unwrap();
+    for chunk in [1, 3, 7, 64] {
+        let mut task =
+            RangeDigest::excluding("sha256", ASSET.len() as u64, &[range(2, 6)]).unwrap();
+        for (i, part) in ASSET.chunks(chunk).enumerate() {
+            task.feed_at((i * chunk) as u64, part);
+        }
+        assert_eq!(task.finish().unwrap(), want, "chunk {chunk}");
+    }
+
+    // Bytes that went past before they were offered leave the task incomplete.
+    let mut task = RangeDigest::new("sha256", vec![range(0, 4)]).unwrap();
+    task.feed_at(2, &ASSET[2..]);
+    assert!(task.finish().is_none());
+
+    // A box hash, offered as one run.
+    let names = boxes().iter().map(|b| b.name).collect::<Vec<_>>();
+    let mut binding = BoxHash::placeholder("sha256", names).unwrap();
+    let mut task = binding.task(ASSET.len() as u64, &boxes(), None).unwrap();
+    task.feed_at(0, ASSET);
+    binding.apply(task).unwrap();
+    let mut task = binding.task(ASSET.len() as u64, &boxes(), None).unwrap();
+    assert!(feed_slice(&mut task, ASSET));
+    binding.check(task).unwrap();
+}
