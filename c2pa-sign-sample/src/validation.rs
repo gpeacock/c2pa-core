@@ -143,6 +143,16 @@ pub fn validate(
     checked.finish(task)
 }
 
+/// Validate a detached manifest store `bytes` against all of the asset in
+/// `file`, whatever its format: its binding must be a data hash without
+/// exclusions.
+pub fn validate_detached(bytes: &[u8], file: &mut File) -> Result<ValidationReport> {
+    let checked = check_store(bytes)?;
+    let mut task = checked.detached_task(file.metadata()?.len())?;
+    feed_reader(&mut task, file)?;
+    checked.finish(task)
+}
+
 /// Validate an asset with an embedded manifest store, reading it through `io`:
 /// parse it as `format`, or as the format its content shows when `None`, find
 /// and check the store, then hash the active binding's coverage.
@@ -224,16 +234,13 @@ impl Checked {
         store: Option<&Item>,
         embedded: bool,
     ) -> Result<BindingTask> {
+        if !embedded {
+            return self.detached_task(structure.total_size());
+        }
         let total = structure.total_size();
         let alg = self.default_alg.as_deref();
         Ok(match &self.binding {
             ActiveBinding::Boxes(binding) => {
-                if !embedded {
-                    return Err(
-                        "a box hash binds an embedded manifest; detached validation needs a data hash"
-                            .into(),
-                    );
-                }
                 let boxes =
                     structure.complete_boxes(store.map(|item| (item, "C2PA")), "c2pa.after")?;
                 BindingTask::Boxes(binding.task(total, &asset::asset_boxes(&boxes)?, alg)?)
@@ -252,6 +259,27 @@ impl Checked {
                 BindingTask::Data(Box::new(binding.task(total, alg)?))
             }
         })
+    }
+
+    /// The hashing the active binding calls for when the store is detached from
+    /// an asset of `total` bytes: a data hash over all of it. Reads nothing.
+    pub fn detached_task(&self, total: u64) -> Result<BindingTask> {
+        match &self.binding {
+            ActiveBinding::Boxes(_) => Err(
+                "a box hash binds an embedded manifest; detached validation needs a data hash"
+                    .into(),
+            ),
+            ActiveBinding::Data(binding) => {
+                if binding.exclusions.as_deref().is_some_and(|e| !e.is_empty()) {
+                    return Err(
+                        "data-hash exclusions differ from the supported container's manifest ranges"
+                            .into(),
+                    );
+                }
+                let task = binding.task(total, self.default_alg.as_deref())?;
+                Ok(BindingTask::Data(Box::new(task)))
+            }
+        }
     }
 
     /// Check a fully fed [`binding_task`](Self::binding_task).

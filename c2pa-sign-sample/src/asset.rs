@@ -1,7 +1,7 @@
 //! Container access and size-stable embedding through asset-io.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 
 use asset_io::{BoxInfo, Chunk, HandlerRegistry, Item, Structure, Updates};
@@ -18,11 +18,17 @@ use crate::{Result, TestSigner, validation};
 const ALG: &str = "sha256";
 
 pub fn open(path: &Path) -> Result<(File, Structure)> {
+    let (file, structure) = parse(path)?;
+    let structure = structure.map_err(|e| format!("parse {}: {e}", path.display()))?;
+    Ok((file, structure))
+}
+
+/// The opened file, and its structure or why it could not be parsed.
+fn parse(path: &Path) -> Result<(File, asset_io::Result<Structure>)> {
     let mut file = File::open(path)?;
     let registry = HandlerRegistry::builtin();
     let extension = path.extension().and_then(|extension| extension.to_str());
-    let structure = Structure::parse(&registry, &mut file, extension)
-        .map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let structure = Structure::parse(&registry, &mut file, extension);
     Ok((file, structure))
 }
 
@@ -75,8 +81,18 @@ pub fn hash_asset(file: &mut File, total: u64, alg: &str, ranges: &[HashRange]) 
 }
 
 pub fn ca_path(output: &Path) -> PathBuf {
-    let mut path = output.as_os_str().to_os_string();
-    path.push(".ca.pem");
+    with_suffix(output, ".ca.pem")
+}
+
+/// Where [`sign`] writes the detached manifest store of an asset it cannot embed
+/// one in.
+pub fn sidecar_path(output: &Path) -> PathBuf {
+    with_suffix(output, ".c2pa")
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_os_string();
+    path.push(suffix);
     PathBuf::from(path)
 }
 
@@ -91,11 +107,18 @@ fn temporary_for(path: &Path) -> Result<NamedTempFile> {
 /// Which hard binding [`sign`] uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BindingChoice {
-    /// A box hash for JPEG, PNG and RIFF, or a data hash for SVG.
+    /// A box hash for JPEG, PNG and RIFF, else a data hash.
     #[default]
     Recommended,
     /// A data hash, where the container allows one.
     Data,
+}
+
+/// The hard binding a [`Binding`] is.
+#[derive(Clone, Copy)]
+enum Kind {
+    Data,
+    Boxes,
 }
 
 /// A hard binding being embedded: placeholder first, then filled in.
@@ -109,9 +132,9 @@ enum Binding {
 
 impl Binding {
     /// A placeholder sized for the planned output.
-    fn placeholder(kind: BindingChoice, planned: &Structure) -> Result<Self> {
+    fn placeholder(kind: Kind, planned: &Structure) -> Result<Self> {
         Ok(match kind {
-            BindingChoice::Data => {
+            Kind::Data => {
                 let exclusions = exclusions(planned)?.len();
                 let binding = DataHash::placeholder(ALG, exclusions).ok_or("unsupported hash")?;
                 Self::Data {
@@ -119,7 +142,7 @@ impl Binding {
                     exclusions,
                 }
             }
-            BindingChoice::Recommended => {
+            Kind::Boxes => {
                 let boxes = planned.c2pa_boxes()?;
                 let boxes = asset_boxes(&boxes)?;
                 let binding = BoxHash::placeholder(ALG, boxes.iter().map(|b| b.name))
@@ -218,23 +241,29 @@ pub fn asset_boxes(boxes: &[BoxInfo]) -> Result<Vec<AssetBox<'_>>> {
 /// The source is parsed once. The output is never parsed: its layout is the write
 /// plan's, and its hard binding is hashed from the bytes as they are written.
 /// Publish only after the signed store verifies and reads back from the output.
+///
+/// An asset in a format asset-io does not know cannot hold a store: it is copied
+/// to `output` unchanged, with a detached store whose data hash covers all of it
+/// at [`sidecar_path`].
 pub fn sign(input: &Path, output: &Path, choice: BindingChoice) -> Result<()> {
     let ca = ca_path(output);
     if output.try_exists()? || ca.try_exists()? {
         return Err("output or CA file already exists; choose a new output path".into());
     }
-    let (mut source, structure) = open(input)?;
-    // The released container API reports geometry, not a binding recommendation.
-    let kind = match structure.container_id() {
-        "jpeg" | "png" | "riff" => choice,
-        "svg" => BindingChoice::Data,
-        _ => {
-            return Err(format!(
-                "{}: embedded signing is not implemented; dump is supported",
-                structure.container_id()
-            )
-            .into());
+    let (mut source, structure) = match parse(input)? {
+        (source, Ok(structure)) => (source, structure),
+        (source, Err(asset_io::Error::UnsupportedFormat)) => {
+            return sign_detached(source, output, &ca);
         }
+        (_, Err(e)) => return Err(format!("parse {}: {e}", input.display()).into()),
+    };
+    // Box hashes are implemented for the containers whose boxes are tested here.
+    // Every other container gets a data hash where asset-io allows one; it
+    // refuses containers that C2PA binds otherwise (ISO BMFF) or whose embedding
+    // rules it does not implement (PDF).
+    let kind = match (structure.container_id(), choice) {
+        ("jpeg" | "png" | "riff", BindingChoice::Recommended) => Kind::Boxes,
+        _ => Kind::Data,
     };
     let previous = structure.c2pa_store(&mut source)?;
     if let Some(previous) = &previous {
@@ -281,19 +310,66 @@ pub fn sign(input: &Path, output: &Path, choice: BindingChoice) -> Result<()> {
     if written.read_content(temporary.as_file_mut(), item)? != manifest.store {
         return Err("signed store did not read back from the output".into());
     }
-    temporary.as_file_mut().sync_all()?;
+    publish(vec![
+        (with_contents(&ca, signer.ca_pem().as_bytes())?, &ca),
+        (temporary, output),
+    ])
+}
 
-    let mut ca_temp = temporary_for(&ca)?;
-    ca_temp.write_all(signer.ca_pem().as_bytes())?;
-    ca_temp.as_file_mut().sync_all()?;
-    ca_temp.persist_noclobber(&ca)?;
-    if let Err(error) = temporary.persist_noclobber(output) {
-        std::fs::remove_file(&ca).map_err(|cleanup| {
-            format!(
-                "publish asset failed: {error}; removing newly created CA also failed: {cleanup}"
-            )
-        })?;
-        return Err(error.into());
+/// [`sign`] for an asset that cannot hold a store: copy it, and hash all of the
+/// copy into a detached store.
+fn sign_detached(mut source: File, output: &Path, ca: &Path) -> Result<()> {
+    let sidecar = sidecar_path(output);
+    if sidecar.try_exists()? {
+        return Err("sidecar file already exists; choose a new output path".into());
+    }
+    source.rewind()?;
+    let mut temporary = temporary_for(output)?;
+    std::io::copy(&mut source, temporary.as_file_mut())?;
+    temporary.as_file_mut().rewind()?;
+    let binding = DataHash::from_reader(ALG, temporary.as_file_mut())?;
+    let signer = TestSigner::new()?;
+    let store = signer.build_store(&binding, None)?;
+    temporary.as_file_mut().rewind()?;
+    validation::validate_detached(&store, temporary.as_file_mut())?;
+    publish(vec![
+        (with_contents(ca, signer.ca_pem().as_bytes())?, ca),
+        (with_contents(&sidecar, &store)?, &sidecar),
+        (temporary, output),
+    ])
+}
+
+/// A temporary file beside `path` holding `data`.
+fn with_contents(path: &Path, data: &[u8]) -> Result<NamedTempFile> {
+    let mut temporary = temporary_for(path)?;
+    temporary.write_all(data)?;
+    Ok(temporary)
+}
+
+/// Sync each file and move it into place in order, never replacing an existing
+/// file. On failure, the files already published are removed.
+fn publish(files: Vec<(NamedTempFile, &Path)>) -> Result<()> {
+    let mut published: Vec<&Path> = Vec::new();
+    for (temporary, path) in files {
+        let result = temporary.as_file().sync_all().and_then(|()| {
+            temporary
+                .persist_noclobber(path)
+                .map(drop)
+                .map_err(|e| e.error)
+        });
+        if let Err(error) = result {
+            for done in published {
+                std::fs::remove_file(done).map_err(|cleanup| {
+                    format!(
+                        "publish {} failed: {error}; removing {} also failed: {cleanup}",
+                        path.display(),
+                        done.display()
+                    )
+                })?;
+            }
+            return Err(format!("publish {}: {error}", path.display()).into());
+        }
+        published.push(path);
     }
     Ok(())
 }

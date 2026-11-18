@@ -177,6 +177,70 @@ fn content_detection_takes_precedence_over_the_extension() {
 }
 
 #[test]
+fn other_containers_embed_a_data_hash() {
+    let directory = tempfile::tempdir().unwrap();
+    let hex = "47494638396101000100800000000000ffffff2c00000000010001000002024401003b";
+    let gif: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let input = directory.path().join("input.gif");
+    let output = directory.path().join("signed.gif");
+    fs::write(&input, &gif).unwrap();
+    sign(&input, &output);
+    assert!(validate(&output).contains("active c2pa.hash.data binding"));
+    assert!(!asset::sidecar_path(&output).exists());
+}
+
+#[test]
+fn unknown_formats_get_a_detached_whole_asset_data_hash() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("input.xyz");
+    let output = directory.path().join("signed.xyz");
+    let bytes = b"not a format asset-io knows".to_vec();
+    fs::write(&input, &bytes).unwrap();
+    sign(&input, &output);
+    assert_eq!(fs::read(&output).unwrap(), bytes);
+    let sidecar = asset::sidecar_path(&output);
+    let report = success(cli(&[
+        "validate".as_ref(),
+        sidecar.as_os_str(),
+        "--asset".as_ref(),
+        output.as_os_str(),
+    ]));
+    assert!(report.contains("active c2pa.hash.data binding"), "{report}");
+
+    let mut changed = bytes.clone();
+    changed[0] ^= 1;
+    fs::write(&output, changed).unwrap();
+    failure(
+        cli(&[
+            "validate".as_ref(),
+            sidecar.as_os_str(),
+            "--asset".as_ref(),
+            output.as_os_str(),
+        ]),
+        "dataHash.mismatch",
+    );
+
+    // An existing sidecar is never replaced, and nothing is published.
+    let other = directory.path().join("other.xyz");
+    fs::write(asset::sidecar_path(&other), b"existing").unwrap();
+    failure(
+        cli(&[
+            "sign".as_ref(),
+            input.as_os_str(),
+            "-o".as_ref(),
+            other.as_os_str(),
+        ]),
+        "already exists",
+    );
+    assert!(!other.exists());
+    assert!(!asset::ca_path(&other).exists());
+    assert_eq!(fs::read(asset::sidecar_path(&other)).unwrap(), b"existing");
+}
+
+#[test]
 fn detects_asset_signature_and_assertion_tampering() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input.svg");
