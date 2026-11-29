@@ -27,9 +27,10 @@ enum Command {
         #[arg(long)]
         asset: Option<PathBuf>,
     },
-    /// Append an ephemeral test-signed manifest (JPEG, PNG, RIFF, SVG).
+    /// Append an ephemeral test-signed manifest.
     /// Writes a new asset and OUTPUT.ca.pem; neither may already exist.
-    /// Uses a box hash where the container has meaningful boxes, else a data hash.
+    /// Uses a box hash for JPEG, PNG and RIFF, else a data hash. An asset in an
+    /// unknown format is copied unchanged, with a detached store at OUTPUT.c2pa.
     Sign {
         input: PathBuf,
         #[arg(short, long)]
@@ -59,8 +60,7 @@ fn run(cli: Cli) -> Result<()> {
             let report = if structure.container_id() == "c2pa" {
                 let original =
                     original.ok_or("raw .c2pa validation requires --asset <original-file>")?;
-                let (mut file, structure) = asset::open(&original)?;
-                validation::validate(&store, &mut file, &structure, false)?
+                validation::validate_detached(&store, &mut std::fs::File::open(&original)?)?
             } else {
                 if original.is_some() {
                     return Err("--asset is only supported with a raw .c2pa input".into());
@@ -91,6 +91,10 @@ fn run(cli: Cli) -> Result<()> {
             };
             asset::sign(&input, &output, choice)?;
             println!("wrote {}", output.display());
+            let sidecar = asset::sidecar_path(&output);
+            if sidecar.exists() {
+                println!("detached store: {}", sidecar.display());
+            }
             println!("test CA: {}", asset::ca_path(&output).display());
         }
     }

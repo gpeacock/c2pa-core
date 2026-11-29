@@ -3,9 +3,7 @@
 This package demonstrates `c2pa-claim` and `c2pa-store` with
 [`asset-io`](https://github.com/gpeacock/asset-io). File-format code stays in
 asset-io; the core crates do not gain filesystem or container dependencies.
-This checkout temporarily uses the sibling `../asset-io` repository while its
-handler-owned `Structure::c2pa_data_hash_exclusions` API is developed. Restore a
-pinned Git revision containing that API before publishing.
+The sample uses the released `asset-io` 0.6.0 crate from crates.io.
 
 **Local experiments only:** every signing invocation generates a fresh Ed25519
 key and CA/end-entity certificate chain. The private key is discarded. The CA
@@ -22,27 +20,48 @@ cargo run -p c2pa-sign-sample --bin c2pa-asset -- dump manifest.c2pa
 cargo run -p c2pa-sign-sample --bin c2pa-asset -- validate photo.jpg
 
 # Append a new test-signed manifest, preserving any existing store's manifests.
-# Uses a box hash where the container has meaningful boxes, else a data hash.
+# Uses a box hash for JPEG, PNG and RIFF, else a data hash.
 cargo run -p c2pa-sign-sample --bin c2pa-asset -- sign photo.jpg -o signed.jpg
 cargo run -p c2pa-sign-sample --bin c2pa-asset -- validate signed.jpg
 
 # Choose a data hash instead of the recommended box hash.
 cargo run -p c2pa-sign-sample --bin c2pa-asset -- sign photo.jpg -o data.jpg --data-hash
 
+# A format asset-io does not know is copied unchanged, with a detached store
+# (signed.bin.c2pa) whose data hash covers the whole asset.
+cargo run -p c2pa-sign-sample --bin c2pa-asset -- sign data.bin -o signed.bin
+
 # A detached store needs the original asset for its hard-binding check.
-cargo run -p c2pa-sign-sample --bin c2pa-asset -- validate manifest.c2pa --asset photo.jpg
+cargo run -p c2pa-sign-sample --bin c2pa-asset -- validate signed.bin.c2pa --asset signed.bin
 ```
 
-`sign` writes the asset and `signed.jpg.ca.pem`. Neither output may already
-exist, and the input is never overwritten. Output files are published only
-after the patched asset has been parsed and its integrity checks pass.
+### Async validation (optional `tokio` feature)
+
+Validation is one sans-I/O task (`validation::validate_async`): parsing,
+finding the store, checking it, and hashing the active binding, with every read
+answered by its driver. The blocking CLI runs it over a file; with the `tokio`
+feature, `c2pa_sign_sample::tokio::validate` runs it over any tokio
+`AsyncRead + AsyncSeek` through asset-io's tokio adapter. Without the feature,
+nothing depends on tokio.
+
+```sh
+cargo run -p c2pa-sign-sample --example tokio_validate --features tokio -- signed.jpg data.svg
+```
+
+`sign` writes the asset and `signed.jpg.ca.pem`, plus `signed.jpg.c2pa` for a
+detached store. None of them may already exist, and the input is never
+overwritten. The source is parsed once and
+the output is never parsed: its layout comes from asset-io's write plan, and
+its hard binding is hashed from the bytes as they are written. Output files
+are published only after the signed store verifies (signatures and assertion
+hashes) and reads back from the patched output.
 Use an output extension appropriate to the input container: signing does not
-convert media formats. Known extensions select a handler; unknown extensions
-use content detection, which not all handlers implement.
+convert media formats. Content detection takes precedence; the extension is a
+fallback for formats that cannot be detected.
 
 ### Format coverage
 
-All container features in the pinned asset-io revision are enabled:
+All container features in asset-io 0.6.0 are enabled:
 
 | Container family | Dump | Embedded test signing and active hard-binding validation |
 |---|---|---|
@@ -50,11 +69,16 @@ All container features in the pinned asset-io revision are enabled:
 | PNG | yes | box hash; data hash with `--data-hash` |
 | RIFF (WebP, WAV, AVI) | yes | box hash; data hash with `--data-hash` |
 | SVG | yes | data hash, including base64-encoded manifest patching |
+| TIFF, GIF, ID3 and other writable containers | yes | data hash |
 | ISO BMFF (MP4, HEIC, AVIF, M4A, etc.) | yes | not implemented (needs `c2pa.hash.bmff`) |
 | PDF | yes | not implemented |
 | Raw C2PA | yes | detached data-hash validation with `--asset`; not an asset to embed into |
+| Unknown formats | no | detached store whose data hash covers the whole asset |
 
-TIFF is not included in the pinned upstream revision. Unsupported bindings
+A data hash is embedded wherever asset-io gives the container's data-hash
+exclusions; it refuses ISO BMFF, which C2PA binds with `c2pa.hash.bmff`, and
+PDF, whose embedding rules it does not implement. Box hashes are used only for
+the containers whose box naming is tested here. Unsupported bindings
 and signature algorithms fail explicitly; dumping does not require the
 signature or binding to be supported. The store is located with asset-io's
 `Structure::c2pa_store`, which selects the C2PA superbox type, ignoring
@@ -91,13 +115,15 @@ ingredient assertions linking the history.
 
 ### Signing flow
 
-Responsibilities are split so no container knowledge reaches the client:
+Responsibilities are split between container geometry and signing policy:
 
-- asset-io says which hard binding the container calls for
-  (`Structure::c2pa_hash`): a box hash where every element has a box name, a
-  data hash for containers without meaningful boxes (SVG), and a BMFF hash for
-  ISO BMFF, which fails explicitly here. The caller may choose a data hash
-  instead of a box hash. asset-io also finds the store (`c2pa_item`), lists the
+- The sample chooses a box hash for JPEG, PNG and RIFF, and a data hash for
+  every other container; asset-io refuses a data hash where the container
+  needs another binding (ISO BMFF's BMFF hash, not implemented here) or where
+  it lacks the embedding rules (PDF). The caller may choose a data hash
+  instead of a box hash. An asset no handler recognizes is copied unchanged
+  and gets a detached store hashing all of it. asset-io finds the store
+  (`c2pa_item`), lists the
   boxes (`c2pa_boxes`, with the store as one `C2PA` box and trailing data as
   `c2pa.after`) and gives the data-hash exclusions
   (`c2pa_data_hash_exclusions`).

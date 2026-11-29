@@ -4,6 +4,8 @@
 pub mod asset;
 pub mod dump;
 mod ephemeral_cert;
+#[cfg(feature = "tokio")]
+pub mod tokio;
 pub mod validation;
 
 use c2pa_assertions::{Action, Actions, Assertion};
