@@ -9,21 +9,221 @@ use sha2::{Digest, Sha256};
 
 const SALT: &[u8] = &[9u8; 16];
 
+/// A builder with a fixed salt, so two builds of the same content match.
+fn builder() -> ManifestStoreBuilder<Vec<u8>> {
+    ManifestStoreBuilder::new(Vec::new(), "urn:c2pa:test")
+        .unwrap()
+        .with_salt_source(|| SALT.to_vec())
+}
+
+#[test]
+fn assertions_get_a_fresh_random_salt_unless_one_is_supplied() {
+    let mut builder = ManifestStoreBuilder::new(Vec::new(), "urn:c2pa:test").unwrap();
+    builder.add_cbor_assertion("c2pa.a", &[0xa0]).unwrap();
+    builder.add_cbor_assertion("c2pa.b", &[0xa0]).unwrap();
+    builder.add_claim("c2pa.claim.v2", &[0xa0]).unwrap();
+    let bytes = builder.finish().unwrap();
+    let store = ManifestStore::parse(&bytes).unwrap();
+    let manifest = store.active_manifest().unwrap();
+    let salts: Vec<_> = manifest
+        .assertions()
+        .unwrap()
+        .map(|a| a.salt().unwrap())
+        .collect();
+    assert_eq!(salts.len(), 2);
+    assert!(salts.iter().all(|salt| salt.len() == c2pa_store::SALT_LEN));
+    assert_ne!(salts[0], salts[1]);
+
+    let mut next = 0u8;
+    let mut builder = ManifestStoreBuilder::new(Vec::new(), "urn:c2pa:test")
+        .unwrap()
+        .with_salt_source(move || {
+            next += 1;
+            // The second assertion is unsalted.
+            if next == 2 {
+                Vec::new()
+            } else {
+                vec![next; 20]
+            }
+        });
+    builder.add_cbor_assertion("c2pa.a", &[0xa0]).unwrap();
+    builder.add_cbor_assertion("c2pa.b", &[0xa0]).unwrap();
+    builder.add_claim("c2pa.claim.v2", &[0xa0]).unwrap();
+    let bytes = builder.finish().unwrap();
+    let store = ManifestStore::parse(&bytes).unwrap();
+    let manifest = store.active_manifest().unwrap();
+    let salts: Vec<_> = manifest.assertions().unwrap().map(|a| a.salt()).collect();
+    assert_eq!(salts, [Some(&[1u8; 20][..]), None]);
+}
+
+fn simple_store(label: &str, claim: &[u8]) -> Vec<u8> {
+    let mut builder = ManifestStoreBuilder::new(Vec::new(), label).unwrap();
+    builder.add_claim("c2pa.claim.v2", claim).unwrap();
+    builder.add_signature(&[0x80]).unwrap();
+    builder.finish().unwrap()
+}
+
+/// A store holding `parent`'s manifests followed by a new one, `label`.
+fn store_with_parent(parent: &[u8], label: &str) -> Vec<u8> {
+    let parent = ManifestStore::parse(parent).unwrap();
+    let mut builder = ManifestStoreBuilder::new(Vec::new(), label).unwrap();
+    builder.add_parent_store(&parent).unwrap();
+    builder.add_claim("c2pa.claim.v2", &[0xa0]).unwrap();
+    builder.finish().unwrap()
+}
+
+fn labels(bytes: &[u8]) -> Vec<String> {
+    ManifestStore::parse(bytes)
+        .unwrap()
+        .manifests()
+        .map(|m| m.label().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn ingredient_stores_precede_the_new_manifest() {
+    let parent_bytes = simple_store("urn:c2pa:parent", &[0xa0]);
+    let parent = ManifestStore::parse(&parent_bytes).unwrap();
+    // The component shares the parent's history.
+    let component_bytes = store_with_parent(&parent_bytes, "urn:c2pa:component");
+    let component = ManifestStore::parse(&component_bytes).unwrap();
+
+    let mut builder = ManifestStoreBuilder::new(Vec::new(), "urn:c2pa:new").unwrap();
+    builder.add_parent_store(&parent).unwrap();
+    builder.add_component_store(&component).unwrap();
+    // Everything it brings is already present.
+    builder.add_component_store(&component).unwrap();
+    let hash = builder
+        .add_cbor_assertion("c2pa.ingredient.v3", &[0xa0])
+        .unwrap();
+    // The new manifest is being streamed: no more ingredient stores.
+    assert_eq!(
+        builder.add_component_store(&parent),
+        Err(Error::ManifestAlreadyStarted)
+    );
+    builder.add_claim("c2pa.claim.v2", &[0xa0]).unwrap();
+    builder.add_signature(&[0x80]).unwrap();
+    let bytes = builder.finish().unwrap();
+
+    assert_eq!(
+        labels(&bytes),
+        ["urn:c2pa:parent", "urn:c2pa:component", "urn:c2pa:new"]
+    );
+    let store = ManifestStore::parse(&bytes).unwrap();
+    assert_eq!(store.verify_label_consistency(), Ok(()));
+    assert_eq!(
+        store.manifest("urn:c2pa:parent").unwrap().raw(),
+        parent.active_manifest().unwrap().raw()
+    );
+    assert_eq!(
+        store.manifest("urn:c2pa:component").unwrap().raw(),
+        component.active_manifest().unwrap().raw()
+    );
+    let manifest = store.active_manifest().unwrap();
+    assert_eq!(manifest.signature_cose().unwrap(), &[0x80]);
+    let target = store
+        .resolve(&JumbfUri::parse(&hash.url).unwrap(), &manifest)
+        .unwrap();
+    assert_eq!(Sha256::digest(target.payload()).to_vec(), hash.hash);
+}
+
+#[test]
+fn the_claim_also_starts_the_new_manifest() {
+    let parent_bytes = simple_store("urn:c2pa:parent", &[0xa0]);
+    let parent = ManifestStore::parse(&parent_bytes).unwrap();
+    let mut builder = ManifestStoreBuilder::new(Vec::new(), "urn:c2pa:new").unwrap();
+    builder.add_claim("c2pa.claim.v2", &[0xa0]).unwrap();
+    assert_eq!(
+        builder.add_parent_store(&parent),
+        Err(Error::ManifestAlreadyStarted)
+    );
+    let bytes = builder.finish().unwrap();
+    assert_eq!(labels(&bytes), ["urn:c2pa:new"]);
+    let store = ManifestStore::parse(&bytes).unwrap();
+    assert_eq!(
+        store
+            .active_manifest()
+            .unwrap()
+            .assertions()
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn a_parent_must_come_first_and_conflicts_import_nothing() {
+    let parent_bytes = simple_store("urn:c2pa:parent", &[0xa0]);
+    let parent = ManifestStore::parse(&parent_bytes).unwrap();
+    let component_bytes = simple_store("urn:c2pa:component", &[0xa0]);
+    let component = ManifestStore::parse(&component_bytes).unwrap();
+    // Same label as the parent's manifest, different content.
+    let conflicting_bytes = store_with_parent(
+        &simple_store("urn:c2pa:parent", &[0xa1, 0, 1]),
+        "urn:c2pa:other",
+    );
+    let conflicting = ManifestStore::parse(&conflicting_bytes).unwrap();
+
+    let mut builder = ManifestStoreBuilder::new(Vec::new(), "urn:c2pa:new").unwrap();
+    builder.add_component_store(&component).unwrap();
+    assert_eq!(
+        builder.add_parent_store(&parent),
+        Err(Error::ParentNotFirst)
+    );
+
+    let mut builder = ManifestStoreBuilder::new(Vec::new(), "urn:c2pa:new").unwrap();
+    builder.add_parent_store(&parent).unwrap();
+    assert_eq!(
+        builder.add_parent_store(&parent),
+        Err(Error::ParentNotFirst)
+    );
+    assert_eq!(
+        builder.add_component_store(&conflicting),
+        Err(Error::ConflictingManifest)
+    );
+    let own_label = simple_store("urn:c2pa:new", &[0xa0]);
+    assert_eq!(
+        builder.add_component_store(&ManifestStore::parse(&own_label).unwrap()),
+        Err(Error::ConflictingManifest)
+    );
+    builder.add_claim("c2pa.claim.v2", &[0xa0]).unwrap();
+    let bytes = builder.finish().unwrap();
+    // The conflicting store's other manifest was not imported either.
+    assert_eq!(labels(&bytes), ["urn:c2pa:parent", "urn:c2pa:new"]);
+}
+
+#[test]
+fn importing_size_zero_manifest_keeps_new_manifest_separate() {
+    let bytes = simple_store("urn:c2pa:parent", &[0xa0]);
+    let offset = {
+        let store = ManifestStore::parse(&bytes).unwrap();
+        let manifest = store.active_manifest().unwrap();
+        bytes.len() - manifest.raw().len()
+    };
+    let mut bytes = bytes;
+    bytes[offset..offset + 4].copy_from_slice(&0u32.to_be_bytes());
+    let merged = store_with_parent(&bytes, "urn:c2pa:new");
+    let store = ManifestStore::parse(&merged).unwrap();
+    assert_eq!(labels(&merged), ["urn:c2pa:parent", "urn:c2pa:new"]);
+    assert_eq!(
+        store
+            .manifest("urn:c2pa:parent")
+            .unwrap()
+            .claim_cbor()
+            .unwrap(),
+        &[0xa0]
+    );
+}
+
 #[test]
 fn builds_a_store_that_round_trips_and_hashes_match_payload() {
-    let mut builder = ManifestStoreBuilder::new(Vec::<u8>::new(), "urn:c2pa:test").unwrap();
+    let mut builder = builder();
 
     let cbor = builder
-        .add_cbor_assertion("c2pa.hash.data", Some(SALT), &[0xA1, 0x00, 0x01])
+        .add_cbor_assertion("c2pa.hash.data", &[0xA1, 0x00, 0x01])
         .unwrap();
     let icon = builder
-        .add_embedded_file_assertion(
-            "com.example.icon",
-            Some(SALT),
-            "image/svg+xml",
-            None,
-            b"<svg/>",
-        )
+        .add_embedded_file_assertion("com.example.icon", "image/svg+xml", None, b"<svg/>")
         .unwrap();
 
     assert_eq!(cbor.url, "self#jumbf=c2pa.assertions/c2pa.hash.data");
@@ -72,24 +272,17 @@ fn builds_a_store_that_round_trips_and_hashes_match_payload() {
 fn from_reader_matches_in_memory_for_the_same_bytes() {
     let data = b"some file bytes, streamed";
 
-    let mut a = ManifestStoreBuilder::new(Vec::<u8>::new(), "urn:c2pa:test").unwrap();
+    let mut a = builder();
     let hash_a = a
-        .add_embedded_file_assertion(
-            "c2pa.thumbnail.ingredient",
-            Some(SALT),
-            "image/jpeg",
-            None,
-            data,
-        )
+        .add_embedded_file_assertion("c2pa.thumbnail.ingredient", "image/jpeg", None, data)
         .unwrap();
     a.add_claim("c2pa.claim.v2", &[0xA0]).unwrap();
     let bytes_a = a.finish().unwrap();
 
-    let mut b = ManifestStoreBuilder::new(Vec::<u8>::new(), "urn:c2pa:test").unwrap();
+    let mut b = builder();
     let hash_b = b
         .add_embedded_file_assertion_from_reader(
             "c2pa.thumbnail.ingredient",
-            Some(SALT),
             "image/jpeg",
             None,
             data.len() as u64,
@@ -105,11 +298,10 @@ fn from_reader_matches_in_memory_for_the_same_bytes() {
 
 #[test]
 fn from_reader_rejects_a_length_mismatch() {
-    let mut builder = ManifestStoreBuilder::new(Vec::<u8>::new(), "urn:c2pa:test").unwrap();
+    let mut builder = builder();
     let data = b"twelve bytes";
     let result = builder.add_embedded_file_assertion_from_reader(
         "c2pa.thumbnail.ingredient",
-        None,
         "image/jpeg",
         None,
         data.len() as u64 + 1,
@@ -122,24 +314,17 @@ fn from_reader_rejects_a_length_mismatch() {
 fn streaming_writer_matches_in_memory_for_the_same_bytes() {
     let data = b"some file bytes, streamed one piece at a time";
 
-    let mut a = ManifestStoreBuilder::new(Vec::<u8>::new(), "urn:c2pa:test").unwrap();
+    let mut a = builder();
     let hash_a = a
-        .add_embedded_file_assertion(
-            "c2pa.thumbnail.ingredient",
-            Some(SALT),
-            "image/jpeg",
-            None,
-            data,
-        )
+        .add_embedded_file_assertion("c2pa.thumbnail.ingredient", "image/jpeg", None, data)
         .unwrap();
     a.add_claim("c2pa.claim.v2", &[0xA0]).unwrap();
     let bytes_a = a.finish().unwrap();
 
-    let b = ManifestStoreBuilder::new(Vec::<u8>::new(), "urn:c2pa:test").unwrap();
+    let b = builder();
     let mut writer = b
         .begin_embedded_file_assertion(
             "c2pa.thumbnail.ingredient",
-            Some(SALT),
             "image/jpeg",
             None,
             data.len() as u64,
@@ -167,11 +352,10 @@ fn streaming_writer_matches_in_memory_for_the_same_bytes() {
 #[test]
 fn streaming_writer_reports_progress_and_rejects_overrun() {
     let data = b"twelve bytes";
-    let builder = ManifestStoreBuilder::new(Vec::<u8>::new(), "urn:c2pa:test").unwrap();
+    let builder = builder();
     let mut writer = builder
         .begin_embedded_file_assertion(
             "c2pa.thumbnail.ingredient",
-            None,
             "image/jpeg",
             None,
             data.len() as u64,
@@ -192,9 +376,9 @@ fn streaming_writer_reports_progress_and_rejects_overrun() {
 
 #[test]
 fn streaming_writer_rejects_finish_before_all_bytes_written() {
-    let builder = ManifestStoreBuilder::new(Vec::<u8>::new(), "urn:c2pa:test").unwrap();
+    let builder = builder();
     let mut writer = builder
-        .begin_embedded_file_assertion("c2pa.thumbnail.ingredient", None, "image/jpeg", None, 12)
+        .begin_embedded_file_assertion("c2pa.thumbnail.ingredient", "image/jpeg", None, 12)
         .unwrap();
     writer.write_chunk(b"not enough").unwrap();
 
@@ -204,9 +388,9 @@ fn streaming_writer_rejects_finish_before_all_bytes_written() {
 
 #[test]
 fn streaming_writer_cancel_compiles_and_drops_cleanly() {
-    let builder = ManifestStoreBuilder::new(Vec::<u8>::new(), "urn:c2pa:test").unwrap();
+    let builder = builder();
     let mut writer = builder
-        .begin_embedded_file_assertion("c2pa.thumbnail.ingredient", None, "image/jpeg", None, 12)
+        .begin_embedded_file_assertion("c2pa.thumbnail.ingredient", "image/jpeg", None, 12)
         .unwrap();
     writer.write_chunk(b"partial").unwrap();
     writer.cancel(); // discards the builder; nothing left to assert on
@@ -214,9 +398,9 @@ fn streaming_writer_cancel_compiles_and_drops_cleanly() {
 
 #[test]
 fn rejects_assertions_added_after_the_claim() {
-    let mut builder = ManifestStoreBuilder::new(Vec::<u8>::new(), "urn:c2pa:test").unwrap();
+    let mut builder = builder();
     builder.add_claim("c2pa.claim.v2", &[0xA0]).unwrap();
 
-    let result = builder.add_cbor_assertion("too.late", None, &[0xA0]);
+    let result = builder.add_cbor_assertion("too.late", &[0xA0]);
     assert_eq!(result, Err(Error::AssertionsAlreadyFinalized));
 }

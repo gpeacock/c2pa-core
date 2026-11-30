@@ -1,3 +1,4 @@
+use c2pa_claim::HashedUri;
 use serde::{Deserialize, Serialize};
 
 use crate::Assertion;
@@ -6,8 +7,8 @@ use crate::Assertion;
 ///
 /// Wire-compatible with `c2pa-rs`'s `Action`: field names match exactly.
 /// `c2pa-rs` models many more optional fields (`when`, `actors`, `changes`,
-/// `parameters`, ...); this only carries what's needed to produce a valid
-/// [`Action::CREATED`] action, and decoding ignores unknown map keys, so it
+/// ...); this carries creation and ingredient-reference fields, and decoding
+/// ignores unknown map keys, so it
 /// still round-trips assertions that use those other fields without losing
 /// them from a signature-verification standpoint (they're just not exposed
 /// here).
@@ -24,11 +25,23 @@ pub struct Action {
         default
     )]
     pub digital_source_type: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<ActionParameters>,
+}
+
+/// The ingredient references acted on by an action (v2 hashed URIs).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionParameters {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ingredients: Vec<HashedUri>,
 }
 
 impl Action {
     /// The asset was created (as opposed to edited, opened, etc.).
     pub const CREATED: &'static str = "c2pa.created";
+    pub const OPENED: &'static str = "c2pa.opened";
+    pub const PLACED: &'static str = "c2pa.placed";
 
     /// No particular digital source type is claimed -- a reasonable default
     /// for placeholder or synthetic content with nothing more specific to
@@ -40,12 +53,19 @@ impl Action {
         Self {
             action: action.into(),
             digital_source_type: None,
+            parameters: None,
         }
     }
 
     /// Set the digital source type.
     pub fn with_digital_source_type(mut self, source_type: impl Into<String>) -> Self {
         self.digital_source_type = Some(source_type.into());
+        self
+    }
+
+    /// Associate this action with ingredient assertions in the same manifest.
+    pub fn with_ingredients(mut self, ingredients: Vec<HashedUri>) -> Self {
+        self.parameters = Some(ActionParameters { ingredients });
         self
     }
 }

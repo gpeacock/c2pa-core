@@ -3,11 +3,18 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use asset_io::{HandlerRegistry, ItemKind, NullSink, Structure, Updates};
+use asset_io::{Asset, ItemKind, NullSink, Updates};
+use c2pa_assertions::Relationship;
 use c2pa_assertions::{Assertion, DataHash, HashRange};
 use c2pa_cbor::cose::CoseSign1;
-use c2pa_sign_sample::{TestSigner, asset};
+use c2pa_sign_sample::{AssetIngredient, TestSigner, asset};
 use c2pa_store::ManifestStore;
+
+/// Parse the file at `path`, falling back on its extension for the format.
+fn open(path: &Path) -> Asset<fs::File> {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    Asset::open(fs::File::open(path).unwrap(), extension).unwrap()
+}
 
 fn cli(args: &[&std::ffi::OsStr]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_c2pa-asset"))
@@ -64,6 +71,37 @@ fn png() -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect()
+}
+
+fn minimal_pdf() -> Vec<u8> {
+    let body = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+                2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n";
+    let xref = body.len();
+    format!(
+        "{body}xref\n0 3\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n\
+         trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    )
+    .into_bytes()
+}
+
+/// A box: size, type, payload.
+fn bmff_box(name: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut b = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+    b.extend_from_slice(name);
+    b.extend_from_slice(payload);
+    b
+}
+
+/// A non-fragmented MP4: `ftyp`, `moov` with an `mvhd`, and `mdat`.
+fn mp4() -> Vec<u8> {
+    let mut mvhd = vec![0; 4];
+    mvhd.extend_from_slice(&[0; 96]);
+    [
+        bmff_box(b"ftyp", b"isom\0\0\0\0isommp42"),
+        bmff_box(b"moov", &bmff_box(b"mvhd", &mvhd)),
+        bmff_box(b"mdat", &[7; 64]),
+    ]
+    .concat()
 }
 
 fn wav() -> Vec<u8> {
@@ -140,17 +178,17 @@ fn sign_validate_dump_and_append_across_container_families() {
                 == 64)
         );
 
-        let (mut original_file, original_structure) = asset::open(&output).unwrap();
-        let original = asset::read_store(&original_structure, &mut original_file).unwrap();
+        let original_structure = open(&output);
+        let original = asset::read_store(&original_structure).unwrap();
         let original_store = ManifestStore::parse(&original).unwrap();
         let original_manifest = original_store.active_manifest().unwrap();
         sign_with(&output, &appended, flags);
         assert!(
             validate(&appended)
-                .contains("2 manifest(s), 4 assertion hash(es), 2 Ed25519 signature(s)")
+                .contains("2 manifest(s), 5 assertion hash(es), 2 Ed25519 signature(s)")
         );
-        let (mut file, structure) = asset::open(&appended).unwrap();
-        let bytes = asset::read_store(&structure, &mut file).unwrap();
+        let structure = open(&appended);
+        let bytes = asset::read_store(&structure).unwrap();
         let store = ManifestStore::parse(&bytes).unwrap();
         assert_eq!(
             store
@@ -169,7 +207,7 @@ fn content_detection_takes_precedence_over_the_extension() {
         let input = directory.path().join(format!("input.{extension}"));
         let output = directory.path().join(format!("signed.{extension}"));
         fs::write(&input, [0xff, 0xd8, 0xff, 0xd9]).unwrap();
-        let (_, structure) = asset::open(&input).unwrap();
+        let structure = open(&input);
         assert_eq!(structure.container_id(), "jpeg");
         sign(&input, &output);
         assert!(validate(&output).contains("active c2pa.hash.boxes binding"));
@@ -264,8 +302,8 @@ fn detects_asset_signature_and_assertion_tampering() {
     fs::write(&signed, &original).unwrap();
 
     for change_signature in [true, false] {
-        let (mut file, structure) = asset::open(&signed).unwrap();
-        let mut bytes = asset::read_store(&structure, &mut file).unwrap();
+        let structure = open(&signed);
+        let mut bytes = asset::read_store(&structure).unwrap();
         let store = ManifestStore::parse(&bytes).unwrap();
         let manifest = store.active_manifest().unwrap();
         let (offset, replacement) = if change_signature {
@@ -291,13 +329,14 @@ fn detects_asset_signature_and_assertion_tampering() {
             )
         };
         bytes[offset..offset + replacement.len()].copy_from_slice(&replacement);
-        let mut file = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&signed)
             .unwrap();
-        let item = structure.require_item(ItemKind::C2pa).unwrap();
-        structure.patch_exact(&mut file, item, &bytes).unwrap();
+        let asset = Asset::from_parts(structure.into_parts().0, file);
+        let item = asset.require_item(ItemKind::C2pa).unwrap();
+        asset.patch_exact(item, &bytes).unwrap();
         failure(
             cli(&["validate".as_ref(), signed.as_os_str()]),
             if change_signature {
@@ -323,12 +362,11 @@ fn rejects_overbroad_exclusions_even_with_a_valid_signature() {
     }]);
     let bytes = TestSigner::new()
         .unwrap()
-        .build_store(&binding, None)
+        .build_store(&binding, &[])
         .unwrap();
-    let (mut source, structure) = asset::open(&input).unwrap();
+    let structure = open(&input);
     structure
         .write(
-            &mut source,
             &mut fs::File::create(&signed).unwrap(),
             &Updates::new().set_c2pa(bytes),
             &mut NullSink,
@@ -377,25 +415,24 @@ fn appending_a_large_store_handles_multipart_jpeg_transport() {
     binding.pad = vec![0; 160_000];
     let bytes = TestSigner::new()
         .unwrap()
-        .build_store(&binding, None)
+        .build_store(&binding, &[])
         .unwrap();
-    let (mut file, structure) = asset::open(&input).unwrap();
+    let structure = open(&input);
     structure
         .write(
-            &mut file,
             &mut fs::File::create(&existing).unwrap(),
             &Updates::new().set_c2pa(bytes),
             &mut NullSink,
         )
         .unwrap();
-    let (mut file, structure) = asset::open(&existing).unwrap();
+    let structure = open(&existing);
     let item = structure.require_item(ItemKind::C2pa).unwrap();
     assert!(item.extent_count() > 1);
-    let previous = asset::read_store(&structure, &mut file).unwrap();
+    let previous = asset::read_store(&structure).unwrap();
     sign(&existing, &output);
     assert!(validate(&output).contains("2 manifest(s)"));
-    let (mut file, structure) = asset::open(&output).unwrap();
-    let current = asset::read_store(&structure, &mut file).unwrap();
+    let structure = open(&output);
+    let current = asset::read_store(&structure).unwrap();
     let old_store = ManifestStore::parse(&previous).unwrap();
     let new_store = ManifestStore::parse(&current).unwrap();
     assert_eq!(
@@ -412,16 +449,15 @@ fn riff_excludes_chunk_header_and_payload_but_hashes_alignment_padding() {
     fs::write(&input, wav()).unwrap();
     let signer = TestSigner::new().unwrap();
     let mut binding = DataHash::new("sha256", vec![0; 32]);
-    let mut bytes = signer.build_store(&binding, None).unwrap();
+    let mut bytes = signer.build_store(&binding, &[]).unwrap();
     if bytes.len().is_multiple_of(2) {
         binding.pad.push(0);
-        bytes = signer.build_store(&binding, None).unwrap();
+        bytes = signer.build_store(&binding, &[]).unwrap();
     }
     assert_eq!(bytes.len() % 2, 1);
-    let (mut file, structure) = asset::open(&input).unwrap();
+    let structure = open(&input);
     let written = structure
         .write(
-            &mut file,
             &mut fs::File::create(&output).unwrap(),
             &Updates::new().set_c2pa(bytes.clone()),
             &mut NullSink,
@@ -480,38 +516,39 @@ fn failures_never_overwrite_existing_files_or_publish_partial_output() {
     assert_eq!(fs::read(asset::ca_path(&output)).unwrap(), b"existing CA");
     assert!(!output.exists());
 
-    let bmff = directory.path().join("input.mp4");
-    fs::write(&bmff, b"\0\0\0\x18ftypisom\0\0\0\0isommp42").unwrap();
-    fs::remove_file(asset::ca_path(&output)).unwrap();
+    // Signing a PDF fails after parsing, as its embedding is not implemented.
+    let pdf = directory.path().join("input.pdf");
+    fs::write(&pdf, minimal_pdf()).unwrap();
+    let pdf_output = directory.path().join("output.pdf");
     for flags in [&[][..], &["--data-hash"][..]] {
         let mut args = vec![
             "sign".as_ref(),
-            bmff.as_os_str(),
+            pdf.as_os_str(),
             "-o".as_ref(),
-            output.as_os_str(),
+            pdf_output.as_os_str(),
         ];
         args.extend(flags.iter().map(std::ffi::OsStr::new));
         failure(cli(&args), "not implemented");
-        assert!(!output.exists());
-        assert!(!asset::ca_path(&output).exists());
+        assert!(!pdf_output.exists());
+        assert!(!asset::ca_path(&pdf_output).exists());
     }
+    let bmff = directory.path().join("input.mp4");
+    fs::write(&bmff, b"\0\0\0\x18ftypisom\0\0\0\0isommp42").unwrap();
     failure(
         cli(&["dump".as_ref(), input.as_os_str()]),
         "no C2PA manifest store",
     );
 
-    // A BMFF's store can still be inspected even though its binding is unsupported.
+    // A data hash in a BMFF can be inspected, though C2PA binds BMFF otherwise.
     let output = directory.path().join("output.mp4");
     let bytes = TestSigner::new()
         .unwrap()
-        .build_store(&DataHash::new("sha256", vec![0; 32]), None)
+        .build_store(&DataHash::new("sha256", vec![0; 32]), &[])
         .unwrap();
-    let mut source = fs::File::open(&bmff).unwrap();
-    let structure = Structure::parse(&HandlerRegistry::builtin(), &mut source, None).unwrap();
+    let structure = Asset::open(fs::File::open(&bmff).unwrap(), None).unwrap();
     let mut destination = fs::File::create(&output).unwrap();
     structure
         .write(
-            &mut source,
             &mut destination,
             &Updates::new().set_c2pa(bytes),
             &mut NullSink,
@@ -522,6 +559,56 @@ fn failures_never_overwrite_existing_files_or_publish_partial_output() {
     failure(
         cli(&["validate".as_ref(), output.as_os_str()]),
         "not implemented",
+    );
+}
+
+#[test]
+fn bmff_assets_get_a_bmff_hash() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("input.mp4");
+    fs::write(&input, mp4()).unwrap();
+    for (name, flags) in [("signed.mp4", &[][..]), ("data.mp4", &["--data-hash"][..])] {
+        let output = directory.path().join(name);
+        sign_with(&input, &output, flags);
+        let report = validate(&output);
+        assert!(
+            report.contains("1 manifest(s), 2 assertion hash(es), 1 Ed25519 signature(s), active c2pa.hash.bmff.v3 binding"),
+            "{report}"
+        );
+        assert!(!report.contains("additionalExclusionsPresent"));
+    }
+    let signed = directory.path().join("signed.mp4");
+    assert!(success(cli(&["dump".as_ref(), signed.as_os_str()])).contains("c2pa.hash.bmff.v3"));
+
+    // Signed again: the larger store moves the boxes after it.
+    let appended = directory.path().join("appended.mp4");
+    sign(&signed, &appended);
+    assert!(validate(&appended).contains("2 manifest(s), 5 assertion hash(es)"));
+
+    // As an ingredient, its BMFF hash is validated.
+    let parent = AssetIngredient::from_asset(&open(&signed), Relationship::ParentOf).unwrap();
+    let codes = parent
+        .ingredient()
+        .validation_results
+        .clone()
+        .unwrap()
+        .active_manifest
+        .unwrap();
+    let success_codes: Vec<_> = codes.success.iter().map(|s| s.code.as_str()).collect();
+    assert_eq!(
+        success_codes,
+        ["claimSignature.validated", "assertion.bmffHash.match"]
+    );
+
+    // A changed media byte breaks the binding.
+    let mut tampered = fs::read(&signed).unwrap();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    let tampered_path = directory.path().join("tampered.mp4");
+    fs::write(&tampered_path, tampered).unwrap();
+    failure(
+        cli(&["validate".as_ref(), tampered_path.as_os_str()]),
+        "assertion.bmffHash.mismatch",
     );
 }
 

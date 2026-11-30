@@ -86,6 +86,6 @@ pub use jumbf::{ContentBox, Description, Node, SuperBox};
 pub use jumbf_uri::JumbfUri;
 pub use limits::Limits;
 #[cfg(feature = "write")]
-pub use manifest_builder::{AssertionHash, ManifestStoreBuilder};
+pub use manifest_builder::{AssertionHash, ManifestStoreBuilder, SALT_LEN};
 pub use store::{Assertion, AssertionData, Manifest, ManifestKind, ManifestStore};
 pub use uuids::ContentType;

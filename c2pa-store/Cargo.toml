@@ -9,13 +9,15 @@ publish = false
 
 [dependencies]
 sha2 = { version = "0.10", default-features = false, optional = true }
+getrandom = { version = "0.4", default-features = false, optional = true }
 
 [features]
 default = []
 # Enables the streaming JUMBF box emitter (Layer 1 write) and
 # `ManifestStoreBuilder`, which hashes assertions as it writes them (hence
-# `sha2`). The hash algorithm is fixed to SHA-256 for now.
-write = ["dep:sha2"]
+# `sha2`) and salts each one with random bytes (hence `getrandom`). The hash
+# algorithm is fixed to SHA-256 for now.
+write = ["dep:sha2", "dep:getrandom"]
 # Implements the write sink over std::io::Write + Seek (needs `write`), and
 # lets `ManifestStoreBuilder::add_embedded_file_assertion` stream from a
 # `std::io::Read` instead of requiring the whole asset in memory.

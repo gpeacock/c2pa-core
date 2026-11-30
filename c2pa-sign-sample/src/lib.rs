@@ -4,16 +4,19 @@
 pub mod asset;
 pub mod dump;
 mod ephemeral_cert;
+pub mod ingredient;
 #[cfg(feature = "tokio")]
 pub mod tokio;
 pub mod validation;
 
-use c2pa_assertions::{Action, Actions, Assertion};
+use c2pa_assertions::{Action, Actions, Assertion, Ingredient, Relationship};
 use c2pa_cbor::Value;
 use c2pa_cbor::cose::{CoseSign1Builder, HeaderBuilder};
 use c2pa_claim::{Claim, GeneratorInfo, HashedUri};
 use c2pa_store::{ManifestStoreBuilder, ManifestStoreEditor};
 use ed25519_dalek::Signer;
+
+pub use ingredient::{AssetIngredient, ingredient_from_asset};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -50,48 +53,99 @@ impl TestSigner {
         &self.chain.ca_pem
     }
 
-    /// Build a signed manifest, optionally retaining an existing store's children.
-    pub fn build_store(&self, binding: &dyn Assertion, previous: Option<&[u8]>) -> Result<Vec<u8>> {
-        Ok(self.placeholder(binding, previous)?.store)
+    /// Build a signed manifest with `ingredients` (see
+    /// [`placeholder`](Self::placeholder)).
+    pub fn build_store(
+        &self,
+        binding: &dyn Assertion,
+        ingredients: &[AssetIngredient],
+    ) -> Result<Vec<u8>> {
+        Ok(self.placeholder(binding, ingredients)?.store)
     }
 
-    /// Build a signed manifest whose hard binding is a placeholder, optionally
-    /// retaining an existing store's children. [`complete`](Self::complete) fills
-    /// in the real binding later without changing the store's size.
+    /// Build a signed manifest whose hard binding is a placeholder.
+    /// [`complete`](Self::complete) fills in the real binding later without
+    /// changing the store's size.
+    ///
+    /// The store starts as a copy of the parent ingredient's store, if there is
+    /// one, followed by each component's manifests; all are merged before the
+    /// first assertion, then each ingredient's assertion is added. The actions
+    /// assertion opens the parent (or records a creation without one) and
+    /// places each component. At most one ingredient may be `parentOf`;
+    /// `inputTo` is not supported here.
     pub fn placeholder(
         &self,
         binding: &dyn Assertion,
-        previous: Option<&[u8]>,
+        ingredients: &[AssetIngredient],
     ) -> Result<Placeholder> {
+        let is_parent =
+            |i: &&AssetIngredient| i.ingredient().relationship == Relationship::ParentOf;
+        let parents: Vec<_> = ingredients.iter().filter(is_parent).collect();
+        if parents.len() > 1 {
+            return Err("at most one parentOf ingredient is allowed".into());
+        }
+        let components = ingredients.iter().filter(|i| !is_parent(i));
+
         let mut builder = ManifestStoreBuilder::new(Vec::new(), &self.label)?;
         let mut info = GeneratorInfo::new("c2pa-sign-sample");
         info.version = Some(env!("CARGO_PKG_VERSION").to_string());
         let mut claim = Claim::new(&self.label, &self.instance_id, info);
         claim.alg = Some("sha256".to_string());
 
+        let mut add = |builder: &mut ManifestStoreBuilder<Vec<u8>>,
+                       label: &str,
+                       cbor: &[u8]|
+         -> Result<HashedUri> {
+            let hash = builder.add_cbor_assertion(label, cbor)?;
+            let href = HashedUri::new(hash.url, Some(hash.alg.into()), &hash.hash);
+            claim.add_created_assertion(href.clone());
+            Ok(href)
+        };
+
+        // The parent goes first, so the store starts as a copy of its store.
+        // Every ingredient store is merged before the first assertion starts
+        // the new manifest.
+        let merged = parents
+            .into_iter()
+            .chain(components)
+            .map(|source| source.add_to(&mut builder))
+            .collect::<Result<Vec<_>>>()?;
         let mut actions = Actions::new();
-        actions.add_action(
-            Action::new(Action::CREATED)
-                .with_digital_source_type(Action::DIGITAL_SOURCE_TYPE_EMPTY),
-        );
+        let mut placed = Vec::new();
+        for (index, ingredient) in merged.into_iter().enumerate() {
+            let label = match index {
+                0 => Ingredient::LABEL.to_string(),
+                n => format!("{}__{n}", Ingredient::LABEL),
+            };
+            let href = add(&mut builder, &label, &ingredient.to_cbor()?)?;
+            match ingredient.relationship {
+                Relationship::ParentOf => {
+                    actions.add_action(Action::new(Action::OPENED).with_ingredients(vec![href]));
+                }
+                Relationship::ComponentOf => {
+                    placed.push(Action::new(Action::PLACED).with_ingredients(vec![href]));
+                }
+                Relationship::InputTo => {
+                    return Err("inputTo ingredients are not supported by this signer".into());
+                }
+            }
+        }
+        if actions.actions.is_empty() {
+            actions.add_action(
+                Action::new(Action::CREATED)
+                    .with_digital_source_type(Action::DIGITAL_SOURCE_TYPE_EMPTY),
+            );
+        }
+        actions.actions.extend(placed);
+
         // Every assertion is added the same way, whatever its type.
         for assertion in [binding, &actions as &dyn Assertion] {
-            let hash =
-                builder.add_cbor_assertion(assertion.label(), None, &assertion.to_cbor()?)?;
-            claim.add_created_assertion(HashedUri::new(
-                hash.url,
-                Some(hash.alg.into()),
-                &hash.hash,
-            ));
+            add(&mut builder, assertion.label(), &assertion.to_cbor()?)?;
         }
         let claim_cbor = claim.to_cbor()?;
         builder.add_claim("c2pa.claim.v2", &claim_cbor)?;
         builder.add_signature(&self.sign(&claim_cbor)?)?;
         let store = builder.finish()?;
-        let store = match previous {
-            Some(previous) => asset_io::jumbf::extend(previous, &store)?,
-            None => store,
-        };
         Ok(Placeholder { store, claim })
     }
 

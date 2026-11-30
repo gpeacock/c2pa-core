@@ -1,35 +1,22 @@
 //! Integrity checks, deliberately separate from certificate trust evaluation.
 
-use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 
 use asset_io::io::Io;
 use asset_io::task::Task;
-use asset_io::{HandlerRegistry, Item, Structure};
+use asset_io::{Asset, ByteRange, HandlerRegistry, Item, Structure};
 use c2pa_assertions::{
-    Assertion, BoxHash, BoxHashTask, DataHash, Feed, Need, RangeDigest, feed_reader,
+    Assertion, BmffHash, BmffHashTask, BoxHash, BoxHashTask, DataHash, Feed, Need, RangeDigest,
+    feed_reader,
 };
 use c2pa_cbor::Value;
 use c2pa_cbor::cose::{CoseSign1, Label};
-use c2pa_claim::HashedUri;
+use c2pa_claim::AnyClaim;
 use c2pa_store::{ContentType, JumbfUri, ManifestStore};
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::Deserialize;
 use x509_parser::prelude::parse_x509_certificate;
 
 use crate::{Result, asset};
-
-#[derive(Deserialize)]
-struct AnyClaim {
-    signature: String,
-    #[serde(default)]
-    created_assertions: Vec<HashedUri>,
-    #[serde(default)]
-    gathered_assertions: Vec<HashedUri>,
-    #[serde(default)]
-    assertions: Vec<HashedUri>,
-    #[serde(default)]
-    alg: Option<String>,
-}
 
 #[derive(Debug)]
 pub struct ValidationReport {
@@ -43,10 +30,34 @@ pub struct ValidationReport {
     pub additional_exclusions: bool,
 }
 
+impl ValidationReport {
+    /// The C2PA success code for the hard binding that was checked.
+    pub fn binding_match_code(&self) -> &'static str {
+        match self.binding {
+            BoxHash::LABEL => "assertion.boxesHash.match",
+            BmffHash::LABEL | BmffHash::LABEL_V2 => "assertion.bmffHash.match",
+            _ => "assertion.dataHash.match",
+        }
+    }
+
+    /// The C2PA informational code for [`additional_exclusions`](Self::additional_exclusions),
+    /// if it is set.
+    pub fn additional_exclusions_code(&self) -> Option<&'static str> {
+        self.additional_exclusions.then_some(match self.binding {
+            BmffHash::LABEL | BmffHash::LABEL_V2 => {
+                "assertion.bmffHash.additionalExclusionsPresent"
+            }
+            _ => "assertion.boxesHash.additionalExclusionsPresent",
+        })
+    }
+}
+
 /// The active manifest's hard binding.
 enum ActiveBinding {
     Data(DataHash),
     Boxes(BoxHash),
+    /// A BMFF hash, and the label it was found under (v3, or the deprecated v2).
+    Bmff(BmffHash, &'static str),
 }
 
 fn verify_signature(bytes: &[u8], claim: &[u8]) -> Result<()> {
@@ -125,32 +136,50 @@ fn verify_signature(bytes: &[u8], claim: &[u8]) -> Result<()> {
 /// Certificate paths, trust, revocation, timestamps and ingredients are NOT verified.
 ///
 /// A blocking driver for the sans-I/O steps: [`check_store`], then
-/// [`Checked::binding_task`] fed from `file`, then [`Checked::finish`].
-pub fn validate(
+/// [`Checked::binding_task`] (or, for a BMFF hash, [`Checked::bmff_task`]) fed
+/// from `asset`, then [`Checked::finish`].
+pub fn validate<S: Read + Seek>(
     bytes: &[u8],
-    file: &mut File,
-    structure: &Structure,
+    asset: &Asset<S>,
     embedded: bool,
 ) -> Result<ValidationReport> {
     let checked = check_store(bytes)?;
-    let store = if embedded {
-        structure.c2pa_item()?
-    } else {
-        None
+    let mut task = match checked.bmff_task(asset)? {
+        Some(task) => task,
+        None => {
+            let store = if embedded { asset.c2pa_item()? } else { None };
+            checked.binding_task(asset, store, embedded)?
+        }
     };
-    let mut task = checked.binding_task(structure, store, embedded)?;
-    feed_reader(&mut task, file)?;
+    feed_asset(&mut task, asset)?;
     checked.finish(task)
 }
 
 /// Validate a detached manifest store `bytes` against all of the asset in
-/// `file`, whatever its format: its binding must be a data hash without
+/// `src`, whatever its format: its binding must be a data hash without
 /// exclusions.
-pub fn validate_detached(bytes: &[u8], file: &mut File) -> Result<ValidationReport> {
+pub fn validate_detached<R: Read + Seek>(bytes: &[u8], src: &mut R) -> Result<ValidationReport> {
     let checked = check_store(bytes)?;
-    let mut task = checked.detached_task(file.metadata()?.len())?;
-    feed_reader(&mut task, file)?;
+    let mut task = checked.detached_task(src.seek(SeekFrom::End(0))?)?;
+    feed_reader(&mut task, src)?;
     checked.finish(task)
+}
+
+/// Feed `task` the bytes it needs, read from `asset`'s source.
+pub fn feed_asset<S: Read + Seek>(task: &mut (impl Feed + ?Sized), asset: &Asset<S>) -> Result<()> {
+    let mut buf = vec![0u8; 64 * 1024];
+    while let Some(need) = task.need() {
+        let mut at = need.offset;
+        asset.stream_range(ByteRange::new(need.offset, need.len)?, &mut buf, |chunk| {
+            task.feed_at(at, chunk);
+            at += chunk.len() as u64;
+            Ok(())
+        })?;
+        if task.need() == Some(need) {
+            return Err("the asset ended before the bytes its binding covers".into());
+        }
+    }
+    Ok(())
 }
 
 /// Validate an asset with an embedded manifest store, reading it through `io`:
@@ -205,6 +234,7 @@ pub struct Checked {
 pub enum BindingTask {
     Data(Box<RangeDigest>),
     Boxes(BoxHashTask),
+    Bmff(Box<BmffHashTask>),
 }
 
 impl Feed for BindingTask {
@@ -212,6 +242,7 @@ impl Feed for BindingTask {
         match self {
             Self::Data(task) => task.need(),
             Self::Boxes(task) => task.need(),
+            Self::Bmff(task) => task.need(),
         }
     }
 
@@ -219,15 +250,34 @@ impl Feed for BindingTask {
         match self {
             Self::Data(task) => task.feed(data),
             Self::Boxes(task) => task.feed(data),
+            Self::Bmff(task) => task.feed(data),
         }
     }
 }
 
 impl Checked {
+    /// For a BMFF hash, the hashing it calls for in `asset`: its exclusions
+    /// select boxes by what they hold, so this walks the asset's box headers and
+    /// reads the bytes the exclusions compare. `None` for other bindings.
+    pub fn bmff_task<S: Read + Seek>(&self, asset: &Asset<S>) -> Result<Option<BindingTask>> {
+        let ActiveBinding::Bmff(binding, _) = &self.binding else {
+            return Ok(None);
+        };
+        let boxes = asset::bmff_boxes(asset)?;
+        let task = binding.task(
+            asset.total_size(),
+            &boxes,
+            asset::read_bytes(asset),
+            self.default_alg.as_deref(),
+        )?;
+        Ok(Some(BindingTask::Bmff(Box::new(task))))
+    }
+
     /// The hashing the active binding calls for in the asset `structure`
     /// describes. `store` is its embedded manifest store's item, from
     /// [`Structure::c2pa_item`], when `embedded`.
-    /// Reads nothing.
+    /// Reads nothing, so a BMFF hash, which must read the asset's box tree, is
+    /// refused: use [`bmff_task`](Self::bmff_task).
     pub fn binding_task(
         &self,
         structure: &Structure,
@@ -241,9 +291,15 @@ impl Checked {
         let alg = self.default_alg.as_deref();
         Ok(match &self.binding {
             ActiveBinding::Boxes(binding) => {
-                let boxes =
-                    structure.complete_boxes(store.map(|item| (item, "C2PA")), "c2pa.after")?;
+                let boxes = structure.c2pa_boxes()?;
                 BindingTask::Boxes(binding.task(total, &asset::asset_boxes(&boxes)?, alg)?)
+            }
+            ActiveBinding::Bmff(..) => {
+                return Err(
+                    "BMFF hash validation reads the asset's box tree; sans-I/O validation of it \
+                     is not implemented"
+                        .into(),
+                );
             }
             ActiveBinding::Data(binding) => {
                 let expected = match store {
@@ -265,8 +321,9 @@ impl Checked {
     /// an asset of `total` bytes: a data hash over all of it. Reads nothing.
     pub fn detached_task(&self, total: u64) -> Result<BindingTask> {
         match &self.binding {
-            ActiveBinding::Boxes(_) => Err(
-                "a box hash binds an embedded manifest; detached validation needs a data hash"
+            ActiveBinding::Boxes(_) | ActiveBinding::Bmff(..) => Err(
+                "a box or BMFF hash binds an embedded manifest; detached validation needs a data \
+                 hash"
                     .into(),
             ),
             ActiveBinding::Data(binding) => {
@@ -292,6 +349,10 @@ impl Checked {
             (ActiveBinding::Boxes(binding), BindingTask::Boxes(task)) => {
                 self.report.additional_exclusions = binding.check(task)?.additional_exclusions;
                 self.report.binding = BoxHash::LABEL;
+            }
+            (ActiveBinding::Bmff(binding, label), BindingTask::Bmff(task)) => {
+                self.report.additional_exclusions = binding.check(*task)?.additional_exclusions;
+                self.report.binding = label;
             }
             _ => return Err("binding task does not match the active binding".into()),
         }
@@ -319,7 +380,7 @@ pub fn check_store(bytes: &[u8]) -> Result<Checked> {
     let mut active_binding = None;
     for (index, manifest) in manifests.iter().enumerate() {
         let claim_bytes = manifest.claim_cbor()?;
-        let claim: AnyClaim = c2pa_cbor::from_slice(claim_bytes)?;
+        let claim = AnyClaim::from_cbor(claim_bytes)?;
         let target = store.resolve(&JumbfUri::parse(&claim.signature)?, manifest)?;
         let offset = (target.raw.as_ptr() as usize)
             .checked_sub(manifest.raw().as_ptr() as usize)
@@ -339,20 +400,24 @@ pub fn check_store(bytes: &[u8]) -> Result<Checked> {
         };
         verify_signature(signature, claim_bytes)?;
         report.signatures += 1;
-        let refs = claim
-            .created_assertions
-            .iter()
-            .chain(&claim.gathered_assertions)
-            .chain(&claim.assertions);
         let mut count = 0;
-        for href in refs {
+        for href in claim.assertion_refs() {
             href.verify(&store, manifest, claim.alg.as_deref())
                 .map_err(|e| format!("assertion {}: {e:?}", href.url()))?;
             count += 1;
             if index + 1 == manifests.len() {
                 let target = store.resolve(&href.jumbf_uri()?, manifest)?;
-                let label = target.label();
-                if label == Some(DataHash::LABEL) || label == Some(BoxHash::LABEL) {
+                let label = target.label().and_then(|label| {
+                    [
+                        DataHash::LABEL,
+                        BoxHash::LABEL,
+                        BmffHash::LABEL,
+                        BmffHash::LABEL_V2,
+                    ]
+                    .into_iter()
+                    .find(|known| *known == label)
+                });
+                if let Some(label) = label {
                     if target.content_type() != ContentType::Cbor {
                         return Err("hard-binding assertion has the wrong content-type UUID".into());
                     }
@@ -362,16 +427,16 @@ pub fn check_store(bytes: &[u8]) -> Result<Checked> {
                     let content = target
                         .find_content(b"cbor")
                         .ok_or("hard binding is not CBOR")?;
-                    let binding = if label == Some(DataHash::LABEL) {
-                        ActiveBinding::Data(DataHash::from_cbor(content.data)?)
-                    } else {
-                        ActiveBinding::Boxes(BoxHash::from_cbor(content.data)?)
+                    let binding = match label {
+                        DataHash::LABEL => ActiveBinding::Data(DataHash::from_cbor(content.data)?),
+                        BoxHash::LABEL => ActiveBinding::Boxes(BoxHash::from_cbor(content.data)?),
+                        _ => ActiveBinding::Bmff(BmffHash::from_cbor(content.data)?, label),
                     };
                     active_binding = Some((binding, claim.alg.clone()));
-                } else if target
-                    .label()
-                    .is_some_and(|label| label.starts_with("c2pa.hash."))
-                {
+                } else if target.label().is_some_and(|label| {
+                    // C2PA 2.5, 16.3.2.1: the original BMFF hash is ignored.
+                    label.starts_with("c2pa.hash.") && label != "c2pa.hash.bmff"
+                }) {
                     return Err(format!("unsupported hard binding: {:?}", target.label()).into());
                 }
             }
@@ -382,7 +447,8 @@ pub fn check_store(bytes: &[u8]) -> Result<Checked> {
         report.assertions += count;
     }
     let (binding, default_alg) = active_binding.ok_or(
-        "active manifest has no supported, signed c2pa.hash.data or c2pa.hash.boxes binding",
+        "active manifest has no supported, signed c2pa.hash.data, c2pa.hash.boxes or \
+         c2pa.hash.bmff.v3 binding",
     )?;
     Ok(Checked {
         report,

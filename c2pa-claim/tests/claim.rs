@@ -1,7 +1,7 @@
 //! Tests for v2 `Claim` CBOR encoding/decoding and field mapping.
 
 use c2pa_cbor::Value;
-use c2pa_claim::{Claim, GeneratorInfo, HashedUri};
+use c2pa_claim::{AnyClaim, Claim, GeneratorInfo, HashedUri};
 
 const HASH: &[u8] = &[0xAB; 32];
 
@@ -158,4 +158,63 @@ fn update_assertion_hash_replaces_only_the_referenced_hash() {
     assert_eq!(claim.created_assertions[1].hash(), &[7; 32]);
     // Same-length hashes keep the claim the same length, so it can be updated in place.
     assert_eq!(claim.to_cbor().unwrap().len(), before);
+}
+
+/// A v1 claim (`claim-map`), as older manifests hold: a `claim_generator`
+/// string, an `assertions` list and `dc:format`, no `created_assertions`.
+#[derive(serde::Serialize)]
+struct V1Claim {
+    claim_generator: &'static str,
+    claim_generator_info: Vec<GeneratorInfo>,
+    signature: &'static str,
+    assertions: Vec<HashedUri>,
+    #[serde(rename = "dc:format")]
+    format: &'static str,
+    #[serde(rename = "instanceID")]
+    instance_id: &'static str,
+    alg: &'static str,
+}
+
+#[test]
+fn any_claim_reads_v1_claims_that_claim_rejects() {
+    let href = HashedUri::new(
+        "self#jumbf=c2pa.assertions/c2pa.hash.data",
+        Some("sha256".into()),
+        HASH,
+    );
+    let bytes = c2pa_cbor::to_vec_deterministic(&V1Claim {
+        claim_generator: "old_generator/1.0",
+        claim_generator_info: vec![GeneratorInfo::new("old_generator")],
+        signature: "self#jumbf=c2pa.signature",
+        assertions: vec![href.clone()],
+        format: "image/jpeg",
+        instance_id: "xmp:iid:v1",
+        alg: "sha256",
+    })
+    .unwrap();
+    assert!(Claim::from_cbor(&bytes).is_err());
+
+    let claim = AnyClaim::from_cbor(&bytes).unwrap();
+    assert_eq!(claim.signature, "self#jumbf=c2pa.signature");
+    assert_eq!(claim.instance_id.as_deref(), Some("xmp:iid:v1"));
+    assert_eq!(claim.alg.as_deref(), Some("sha256"));
+    assert_eq!(claim.assertion_refs().collect::<Vec<_>>(), [&href]);
+}
+
+#[test]
+fn any_claim_reads_v2_created_then_gathered_assertions() {
+    let mut claim = sample_claim();
+    let gathered = HashedUri::new(
+        "self#jumbf=c2pa.assertions/c2pa.metadata",
+        Some("sha256".into()),
+        HASH,
+    );
+    claim.gathered_assertions = Some(vec![gathered.clone()]);
+    let any = AnyClaim::from_cbor(&claim.to_cbor().unwrap()).unwrap();
+    assert_eq!(any.signature, claim.signature);
+    assert_eq!(any.instance_id.as_deref(), Some("xmp:iid:test-instance"));
+    assert_eq!(
+        any.assertion_refs().collect::<Vec<_>>(),
+        [&claim.created_assertions[0], &gathered]
+    );
 }

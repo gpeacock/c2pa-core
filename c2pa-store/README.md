@@ -80,7 +80,29 @@ plain `Sink` with no seek. Hashing, claim assembly, and signing are a higher
 write layer (not yet built) that plugs a `Signer` in above this core.
 
 Features: `write` (emitter, `no_std`+`alloc`), `std` (adds `IoSink` over
-`std::io::Write`+`Seek`).
+`std::io::Read`+`Write`+`Seek`).
+
+`ManifestStoreBuilder` merges ingredients' manifest stores in ahead of the new
+(active) manifest. The new manifest is streamed to the sink, and it is opened by
+the first assertion (or the claim). Every ingredient store must therefore be
+merged before that; a later merge fails with `Error::ManifestAlreadyStarted`.
+
+- `add_parent_store` makes the store start as a copy of the parent's store
+  (every root child, in order). It must be the first import, and only one is
+  allowed (`Error::ParentNotFirst`).
+- `add_component_store` adds a component's manifests after those already
+  imported.
+- Payloads are copied unchanged, so imported hashes and signatures still
+  verify. A manifest whose label was already imported is dropped when its
+  payload hash matches; otherwise, or when it reuses the new manifest's label,
+  the import fails with `Error::ConflictingManifest` and imports nothing.
+
+The builder doesn't create ingredient assertions; that is the caller's policy.
+
+Each assertion gets a fresh random salt (`SALT_LEN`, 16 bytes, from
+`getrandom`) in its description box. `with_salt_source(|| …)` supplies salts
+instead, for deterministic output or a caller's own random number generator.
+An empty salt omits the salt box.
 
 ## Usage
 

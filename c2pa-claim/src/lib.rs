@@ -21,11 +21,13 @@
 //! future embedded consumer, and [`c2pa_cbor`] would need its own `no_std`
 //! support before it mattered here regardless.
 
+mod any_claim;
 mod claim;
 mod generator_info;
 pub mod hash;
 mod hashed_uri;
 
+pub use any_claim::AnyClaim;
 pub use claim::Claim;
 pub use generator_info::GeneratorInfo;
 pub use hashed_uri::{HashedUri, VerifyError};

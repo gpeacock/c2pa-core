@@ -5,8 +5,8 @@
 //! Usage: `cargo run --example build_manifest`
 //!
 //! Each assertion's `HashedUri` is a local variable, produced in source
-//! order; `ingredient` borrows `thumbnail`'s `HashedUri` directly, which is
-//! only possible because `thumbnail` was already built. The borrow checker
+//! order; `ingredient` clones `thumbnail`'s `HashedUri` directly, which is
+//! only possible because `thumbnail` was already built. Source order
 //! already makes a forward reference (and therefore a cycle) impossible --
 //! there is no handle indirection to manage because nothing needs it.
 //!
@@ -34,10 +34,9 @@
 use std::io::Cursor;
 use std::process::ExitCode;
 
-use c2pa_assertions::{Action, Actions, Assertion, DataHash};
+use c2pa_assertions::{Action, Actions, Assertion, DataHash, Ingredient, Relationship};
 use c2pa_claim::{Claim, GeneratorInfo, HashedUri};
 use c2pa_store::{AssertionHash, ManifestStore, ManifestStoreBuilder};
-use serde::Serialize;
 
 /// Stand-in for a real asset's bytes -- in practice, hand `DataHash::from_reader`
 /// a `std::fs::File::open(path)?` instead.
@@ -54,14 +53,12 @@ fn hashed_uri(a: AssertionHash) -> HashedUri {
 fn main() -> ExitCode {
     let mut builder = ManifestStoreBuilder::new(Vec::<u8>::new(), MANIFEST_LABEL).unwrap();
 
-    // Two independent leaves, each an embedded-file assertion. A real salt
-    // would be random per assertion; fixed bytes are enough to demonstrate
-    // the shape.
+    // Two independent leaves, each an embedded-file assertion. The builder
+    // salts every assertion with fresh random bytes.
     let icon_href = hashed_uri(
         builder
             .add_embedded_file_assertion(
                 "com.example.icon",
-                Some(&[1u8; 16]),
                 "image/svg+xml",
                 None,
                 b"<svg>...</svg>",
@@ -73,7 +70,6 @@ fn main() -> ExitCode {
         builder
             .add_embedded_file_assertion(
                 "c2pa.thumbnail.ingredient",
-                Some(&[2u8; 16]),
                 "image/jpeg",
                 Some("thumbnail.jpg"),
                 b"\xFF\xD8\xFF...(jpeg bytes)",
@@ -81,19 +77,15 @@ fn main() -> ExitCode {
             .unwrap(),
     );
 
-    // One dependency: embeds the thumbnail's HashedUri directly -- no
-    // handle, just a borrow of the variable built two steps above.
-    #[derive(Serialize)]
-    struct ToyIngredient<'a> {
-        thumbnail: &'a HashedUri,
-    }
-    let ingredient_cbor = c2pa_cbor::to_vec_deterministic(&ToyIngredient {
-        thumbnail: &thumb_href,
-    })
-    .unwrap();
+    // One dependency: embeds the thumbnail's HashedUri directly, and also
+    // lists the new thumbnail in relatedAssertions as ingredient v3 requires.
+    let mut ingredient = Ingredient::new(Relationship::ComponentOf);
+    ingredient.thumbnail = Some(thumb_href.clone());
+    ingredient.related_assertions = Some(vec![thumb_href.clone()]);
+    let ingredient_cbor = ingredient.to_cbor().unwrap();
     let ingredient_href = hashed_uri(
         builder
-            .add_cbor_assertion("c2pa.ingredient.v3", Some(&[3u8; 16]), &ingredient_cbor)
+            .add_cbor_assertion(Ingredient::LABEL, &ingredient_cbor)
             .unwrap(),
     );
 
@@ -105,7 +97,7 @@ fn main() -> ExitCode {
     let actions_cbor = actions.to_cbor().unwrap();
     let actions_href = hashed_uri(
         builder
-            .add_cbor_assertion(Actions::LABEL, Some(&[4u8; 16]), &actions_cbor)
+            .add_cbor_assertion(Actions::LABEL, &actions_cbor)
             .unwrap(),
     );
 
@@ -116,7 +108,7 @@ fn main() -> ExitCode {
     let data_hash_cbor = data_hash.to_cbor().unwrap();
     let data_hash_href = hashed_uri(
         builder
-            .add_cbor_assertion(DataHash::LABEL, Some(&[5u8; 16]), &data_hash_cbor)
+            .add_cbor_assertion(DataHash::LABEL, &data_hash_cbor)
             .unwrap(),
     );
 

@@ -1,6 +1,8 @@
-use std::path::PathBuf;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use asset_io::Asset;
 use c2pa_sign_sample::{Result, asset, dump, validation};
 use clap::{Parser, Subcommand};
 
@@ -44,8 +46,7 @@ enum Command {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Dump { input } => {
-            let (mut file, structure) = asset::open(&input)?;
-            let store = asset::read_store(&structure, &mut file)?;
+            let store = asset::read_store(&open(&input)?)?;
             dump::dump(&mut std::io::stdout().lock(), &store)?;
         }
         Command::Validate {
@@ -55,26 +56,26 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!(
                 "Scope: integrity only; certificate trust, revocation, timestamps and ingredients NOT evaluated."
             );
-            let (mut file, structure) = asset::open(&input)?;
-            let store = asset::read_store(&structure, &mut file)?;
-            let report = if structure.container_id() == "c2pa" {
+            let input = open(&input)?;
+            let store = asset::read_store(&input)?;
+            let report = if input.container_id() == "c2pa" {
                 let original =
                     original.ok_or("raw .c2pa validation requires --asset <original-file>")?;
-                validation::validate_detached(&store, &mut std::fs::File::open(&original)?)?
+                validation::validate_detached(&store, &mut File::open(&original)?)?
             } else {
                 if original.is_some() {
                     return Err("--asset is only supported with a raw .c2pa input".into());
                 }
-                validation::validate(&store, &mut file, &structure, true)?
+                validation::validate(&store, &input, true)?
             };
             println!(
                 "integrity verified: {} manifest(s), {} assertion hash(es), {} Ed25519 signature(s), active {} binding",
                 report.manifests, report.assertions, report.signatures, report.binding,
             );
-            if report.additional_exclusions {
+            if let Some(code) = report.additional_exclusions_code() {
                 println!(
-                    "note: the binding excludes asset metadata or boxes besides the C2PA store \
-                     (assertion.boxesHash.additionalExclusionsPresent)"
+                    "note: the binding excludes more than the C2PA store and required boxes \
+                     ({code})"
                 );
             }
         }
@@ -99,6 +100,14 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Parse the file at `path`. Content detection takes precedence; the extension
+/// is a fallback for formats that cannot be detected.
+fn open(path: &Path) -> Result<Asset<File>> {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    Asset::open(File::open(path)?, extension)
+        .map_err(|e| format!("parse {}: {e}", path.display()).into())
 }
 
 fn main() -> ExitCode {

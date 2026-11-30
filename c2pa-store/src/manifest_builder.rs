@@ -22,6 +22,8 @@
 //! the fact, a hash can't be corrected once the wrong bytes have already
 //! been fed into it. See `add_embedded_file_assertion`.
 
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -35,6 +37,7 @@ use crate::format::{
     TOGGLE_REQUESTABLE,
 };
 use crate::uuids;
+use crate::{ContentType, ManifestStore, Node};
 
 const LABEL_STORE: &str = "c2pa";
 const LABEL_ASSERTIONS: &str = "c2pa.assertions";
@@ -56,45 +59,178 @@ pub struct AssertionHash {
     pub hash: Vec<u8>,
 }
 
-/// Builds a single-manifest C2PA manifest store: `c2pa` > one manifest >
-/// (`c2pa.assertions` > assertions) + claim.
+/// The length of the random salt each assertion gets by default: the 16 bytes
+/// C2PA recommends as a minimum.
+pub const SALT_LEN: usize = 16;
+
+/// Where assertion salts come from.
+enum SaltSource {
+    Random,
+    Custom(Box<dyn FnMut() -> Vec<u8> + Send>),
+}
+
+impl SaltSource {
+    fn next(&mut self) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Random => {
+                let mut salt = alloc::vec![0u8; SALT_LEN];
+                getrandom::fill(&mut salt).map_err(|_| Error::RandomFailed)?;
+                Ok(salt)
+            }
+            Self::Custom(source) => Ok(source()),
+        }
+    }
+}
+
+impl core::fmt::Debug for SaltSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Random => "Random",
+            Self::Custom(_) => "Custom",
+        })
+    }
+}
+
+/// Builds a C2PA manifest store: `c2pa` > imported manifests + one new
+/// manifest > (`c2pa.assertions` > assertions) + claim.
 ///
-/// Opens the store, manifest, and assertion-store superboxes on construction.
-/// Add assertions with [`add_cbor_assertion`](Self::add_cbor_assertion),
+/// Opens the store superbox on construction, and the new manifest and its
+/// assertion store with the first assertion (or the claim). Add assertions with [`add_cbor_assertion`](Self::add_cbor_assertion),
 /// [`add_embedded_file_assertion`](Self::add_embedded_file_assertion), or --
 /// to supply the payload in chunks over time instead of all at once --
 /// [`begin_embedded_file_assertion`](Self::begin_embedded_file_assertion).
+/// Each assertion gets a fresh random salt ([`SALT_LEN`] bytes) unless a
+/// [`with_salt_source`](Self::with_salt_source) supplies them.
 /// Then call [`add_claim`](Self::add_claim) -- which finalizes the assertion
 /// store, so no more assertions can be added after it -- and finally
 /// [`finish`](Self::finish) to get the underlying sink back.
+///
+/// Ingredients' manifests are merged in with
+/// [`add_parent_store`](Self::add_parent_store) and
+/// [`add_component_store`](Self::add_component_store), ahead of the new
+/// manifest, which stays last (active). Because the new manifest is streamed
+/// to the sink, every ingredient store must be merged before the first
+/// assertion is added ([`Error::ManifestAlreadyStarted`]).
 #[derive(Debug)]
 pub struct ManifestStoreBuilder<S: SeekSink> {
     writer: BoxWriter<S>,
+    /// Whether the new manifest and its assertion store have been opened.
+    manifest_open: bool,
     assertions_open: bool,
+    manifest_label: String,
+    /// The digest of each imported manifest's payload, by label.
+    imported: BTreeMap<String, Vec<u8>>,
+    /// Whether any store has been imported, so a parent can only come first.
+    has_imports: bool,
+    salt_source: SaltSource,
 }
 
 impl<S: SeekSink> ManifestStoreBuilder<S> {
-    /// Start a new manifest store over `sink`, with one manifest labeled
+    /// Start a new, empty manifest store over `sink`, with one manifest labeled
     /// `manifest_label`.
     pub fn new(sink: S, manifest_label: &str) -> Result<Self, Error> {
         let mut writer = BoxWriter::new(sink);
         writer.start_superbox(&uuids::MANIFEST_STORE, LABEL_STORE, None)?;
-        writer.start_superbox(&uuids::MANIFEST, manifest_label, None)?;
-        writer.start_superbox(&uuids::ASSERTION_STORE, LABEL_ASSERTIONS, None)?;
         Ok(Self {
             writer,
+            manifest_open: false,
             assertions_open: true,
+            manifest_label: String::from(manifest_label),
+            imported: BTreeMap::new(),
+            has_imports: false,
+            salt_source: SaltSource::Random,
         })
     }
 
+    /// Supply each assertion's salt from `source` instead of
+    /// [`SALT_LEN`] random bytes: for deterministic output, or a caller's own
+    /// random number generator. An empty salt omits the salt box.
+    pub fn with_salt_source(mut self, source: impl FnMut() -> Vec<u8> + Send + 'static) -> Self {
+        self.salt_source = SaltSource::Custom(Box::new(source));
+        self
+    }
+
+    /// Make this store start as a copy of a parent ingredient's store: every
+    /// child of its root, in order, ahead of the new manifest. It must be the
+    /// first store imported, and there can be only one
+    /// ([`Error::ParentNotFirst`]).
+    ///
+    /// Payloads are copied unchanged, so the parent's hashes and signatures
+    /// still verify. See [`add_component_store`](Self::add_component_store)
+    /// for how duplicates and conflicts are handled.
+    pub fn add_parent_store(&mut self, parent: &ManifestStore<'_>) -> Result<(), Error> {
+        if self.has_imports {
+            return Err(Error::ParentNotFirst);
+        }
+        self.import(parent, true)
+    }
+
+    /// Merge a component ingredient's manifests in, after those already
+    /// imported and ahead of the new manifest. Like the parent's, it must be
+    /// merged before the first assertion ([`Error::ManifestAlreadyStarted`]).
+    ///
+    /// A manifest whose label was already imported is dropped if its payload
+    /// hashes the same, and is an [`Error::ConflictingManifest`] otherwise, as
+    /// is one reusing the new manifest's label. Manifests without a label are
+    /// [`Error::MissingManifestLabel`]. On any error nothing is imported.
+    pub fn add_component_store(&mut self, component: &ManifestStore<'_>) -> Result<(), Error> {
+        self.import(component, false)
+    }
+
+    /// Write `store`'s manifests (and, for a parent, its other root children)
+    /// ahead of the new manifest. Everything is checked before anything is
+    /// written.
+    fn import(&mut self, store: &ManifestStore<'_>, whole: bool) -> Result<(), Error> {
+        if self.manifest_open {
+            return Err(Error::ManifestAlreadyStarted);
+        }
+        let mut added: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut boxes: Vec<([u8; 4], &[u8])> = Vec::new();
+        for node in &store.root().children {
+            match node {
+                Node::Super(sb) => {
+                    let is_manifest = matches!(
+                        sb.content_type(),
+                        ContentType::Manifest
+                            | ContentType::UpdateManifest
+                            | ContentType::ManifestC2md
+                            | ContentType::CompressedManifest
+                    );
+                    if is_manifest {
+                        let label = sb.label().ok_or(Error::MissingManifestLabel)?;
+                        if label == self.manifest_label {
+                            return Err(Error::ConflictingManifest);
+                        }
+                        let digest = Sha256::digest(sb.payload()).to_vec();
+                        match self.imported.get(label).or_else(|| added.get(label)) {
+                            Some(seen) if *seen == digest => continue,
+                            Some(_) => return Err(Error::ConflictingManifest),
+                            None => {
+                                added.insert(String::from(label), digest);
+                            }
+                        }
+                    } else if !whole {
+                        continue;
+                    }
+                    // Reframe from the payload, so a source box sized to the
+                    // end of its input (size zero) can't swallow what follows.
+                    boxes.push((BOX_JUMB, sb.payload()));
+                }
+                Node::Content(content) if whole => boxes.push((content.tbox, content.data)),
+                Node::Content(_) => {}
+            }
+        }
+        for (tbox, payload) in boxes {
+            self.writer.content_box(&tbox, payload)?;
+        }
+        self.imported.append(&mut added);
+        self.has_imports = true;
+        Ok(())
+    }
+
     /// Add a CBOR assertion (already-encoded `data`).
-    pub fn add_cbor_assertion(
-        &mut self,
-        label: &str,
-        salt: Option<&[u8]>,
-        data: &[u8],
-    ) -> Result<AssertionHash, Error> {
-        let mut hasher = self.begin_assertion(label, salt, &uuids::CBOR)?;
+    pub fn add_cbor_assertion(&mut self, label: &str, data: &[u8]) -> Result<AssertionHash, Error> {
+        let mut hasher = self.begin_assertion(label, &uuids::CBOR)?;
         hash_and_write_content_box(&mut hasher, &mut self.writer, &BOX_CBOR, data)?;
         self.end_assertion(label, hasher)
     }
@@ -107,12 +243,11 @@ impl<S: SeekSink> ManifestStoreBuilder<S> {
     pub fn add_embedded_file_assertion(
         &mut self,
         label: &str,
-        salt: Option<&[u8]>,
         media_type: &str,
         file_name: Option<&str>,
         data: &[u8],
     ) -> Result<AssertionHash, Error> {
-        let mut hasher = self.begin_assertion(label, salt, &uuids::EMBEDDED_FILE)?;
+        let mut hasher = self.begin_assertion(label, &uuids::EMBEDDED_FILE)?;
         let bfdb = embedded_file_description(media_type, file_name);
         hash_and_write_content_box(&mut hasher, &mut self.writer, &BOX_BFDB, &bfdb)?;
         hash_and_write_content_box(&mut hasher, &mut self.writer, &BOX_BIDB, data)?;
@@ -146,12 +281,11 @@ impl<S: SeekSink> ManifestStoreBuilder<S> {
     pub fn begin_embedded_file_assertion(
         mut self,
         label: &str,
-        salt: Option<&[u8]>,
         media_type: &str,
         file_name: Option<&str>,
         len: u64,
     ) -> Result<EmbeddedFileAssertionWriter<S>, Error> {
-        let mut hasher = self.begin_assertion(label, salt, &uuids::EMBEDDED_FILE)?;
+        let mut hasher = self.begin_assertion(label, &uuids::EMBEDDED_FILE)?;
         let bfdb = embedded_file_description(media_type, file_name);
         hash_and_write_content_box(&mut hasher, &mut self.writer, &BOX_BFDB, &bfdb)?;
 
@@ -184,13 +318,12 @@ impl<S: SeekSink> ManifestStoreBuilder<S> {
     pub fn add_embedded_file_assertion_from_reader(
         &mut self,
         label: &str,
-        salt: Option<&[u8]>,
         media_type: &str,
         file_name: Option<&str>,
         len: u64,
         mut data: impl std::io::Read,
     ) -> Result<AssertionHash, Error> {
-        let mut hasher = self.begin_assertion(label, salt, &uuids::EMBEDDED_FILE)?;
+        let mut hasher = self.begin_assertion(label, &uuids::EMBEDDED_FILE)?;
 
         let bfdb = embedded_file_description(media_type, file_name);
         hash_and_write_content_box(&mut hasher, &mut self.writer, &BOX_BFDB, &bfdb)?;
@@ -223,16 +356,14 @@ impl<S: SeekSink> ManifestStoreBuilder<S> {
     /// Open the assertion superbox and hash its `jumd` description (header
     /// included), leaving the box open for the caller to write and hash its
     /// content box(es).
-    fn begin_assertion(
-        &mut self,
-        label: &str,
-        salt: Option<&[u8]>,
-        content_uuid: &[u8; 16],
-    ) -> Result<Sha256, Error> {
+    fn begin_assertion(&mut self, label: &str, content_uuid: &[u8; 16]) -> Result<Sha256, Error> {
         if !self.assertions_open {
             return Err(Error::AssertionsAlreadyFinalized);
         }
+        let salt = self.salt_source.next()?;
+        self.open_manifest()?;
         self.writer.start_box(&BOX_JUMB)?;
+        let salt = Some(salt.as_slice()).filter(|salt| !salt.is_empty());
         let jumd = jumd_payload(content_uuid, label, salt)?;
         let mut hasher = Sha256::new();
         hash_and_write_content_box(&mut hasher, &mut self.writer, &BOX_JUMD, &jumd)?;
@@ -276,8 +407,22 @@ impl<S: SeekSink> ManifestStoreBuilder<S> {
         Ok(())
     }
 
+    /// Open the new manifest and its assertion store, if not yet open. No
+    /// more ingredient stores can be merged after this.
+    fn open_manifest(&mut self) -> Result<(), Error> {
+        if !self.manifest_open {
+            self.writer
+                .start_superbox(&uuids::MANIFEST, &self.manifest_label, None)?;
+            self.writer
+                .start_superbox(&uuids::ASSERTION_STORE, LABEL_ASSERTIONS, None)?;
+            self.manifest_open = true;
+        }
+        Ok(())
+    }
+
     fn finalize_assertions(&mut self) -> Result<(), Error> {
         if self.assertions_open {
+            self.open_manifest()?;
             self.writer.end_box()?;
             self.assertions_open = false;
         }

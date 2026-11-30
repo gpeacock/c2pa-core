@@ -16,9 +16,10 @@ fn signature_uri(manifest_label: &str) -> String {
 /// A C2PA v2 claim (`claim-map-v2` in the CDDL): the signed statement that binds
 /// a manifest's assertions together.
 ///
-/// This models the current (v2) claim only. The deprecated v1 `claim-map`
-/// (`claim_generator` string + `claim_generator_info` array + `assertions` +
-/// `dc:format`) is not yet handled.
+/// This models the current (v2) claim only, for building new claims. To read a
+/// claim that may be the deprecated v1 `claim-map` (`claim_generator` string +
+/// `claim_generator_info` array + `assertions` + `dc:format`), use
+/// [`AnyClaim`](crate::AnyClaim).
 ///
 /// `signature` is a plain JUMBF URI string referencing the claim-signature box,
 /// not a [`HashedUri`]. The assertion lists are [`HashedUri`]s; redactions are

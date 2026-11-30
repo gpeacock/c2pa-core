@@ -1,41 +1,25 @@
 //! Container access and size-stable embedding through asset-io.
 
 use std::fs::File;
-use std::io::{Seek, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
-use asset_io::{BoxInfo, Chunk, HandlerRegistry, Item, Structure, Updates};
+use asset_io::{Asset, BoxInfo, Chunk, Item, Name, Structure, Updates};
 use c2pa_assertions::{
-    Assertion, AssetBox, BoxHash, BoxHashTask, DataHash, Feed, HashRange, Need, RangeDigest,
-    feed_reader,
+    Assertion, AssetBox, BmffBox, BmffHash, BmffHashTask, BoxHash, BoxHashTask, DataHash, Feed,
+    HashRange, Need, RangeDigest, Relationship, feed_reader,
 };
 use c2pa_store::ManifestStore;
 use tempfile::NamedTempFile;
 
-use crate::{Result, TestSigner, validation};
+use crate::{AssetIngredient, Result, TestSigner, validation};
 
 /// The hash algorithm for new bindings.
 const ALG: &str = "sha256";
 
-pub fn open(path: &Path) -> Result<(File, Structure)> {
-    let (file, structure) = parse(path)?;
-    let structure = structure.map_err(|e| format!("parse {}: {e}", path.display()))?;
-    Ok((file, structure))
-}
-
-/// The opened file, and its structure or why it could not be parsed.
-fn parse(path: &Path) -> Result<(File, asset_io::Result<Structure>)> {
-    let mut file = File::open(path)?;
-    let registry = HandlerRegistry::builtin();
-    let extension = path.extension().and_then(|extension| extension.to_str());
-    let structure = Structure::parse(&registry, &mut file, extension);
-    Ok((file, structure))
-}
-
-pub fn read_store(structure: &Structure, file: &mut File) -> Result<Vec<u8>> {
-    let bytes = structure
-        .c2pa_store(file)?
-        .ok_or("no C2PA manifest store")?;
+/// `asset`'s C2PA manifest store, checked to parse.
+pub fn read_store<S: Read + Seek>(asset: &Asset<S>) -> Result<Vec<u8>> {
+    let bytes = asset.c2pa_store()?.ok_or("no C2PA manifest store")?;
     ManifestStore::parse(&bytes)?;
     Ok(bytes)
 }
@@ -74,9 +58,14 @@ pub fn exclusions_of(structure: &Structure, item: &Item) -> Result<Vec<HashRange
 }
 
 /// Hash every byte outside validated, ordered exclusion ranges, with bounded memory.
-pub fn hash_asset(file: &mut File, total: u64, alg: &str, ranges: &[HashRange]) -> Result<Vec<u8>> {
+pub fn hash_asset<R: Read + Seek>(
+    src: &mut R,
+    total: u64,
+    alg: &str,
+    ranges: &[HashRange],
+) -> Result<Vec<u8>> {
     let mut task = RangeDigest::excluding(alg, total, ranges)?;
-    feed_reader(&mut task, file)?;
+    feed_reader(&mut task, src)?;
     Ok(task.finish().ok_or("asset hash is incomplete")?)
 }
 
@@ -104,7 +93,8 @@ fn temporary_for(path: &Path) -> Result<NamedTempFile> {
     Ok(NamedTempFile::new_in(parent)?)
 }
 
-/// Which hard binding [`sign`] uses.
+/// Which hard binding [`sign`] uses. ISO BMFF always gets a BMFF hash, as
+/// C2PA requires.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BindingChoice {
     /// A box hash for JPEG, PNG and RIFF, else a data hash.
@@ -119,6 +109,7 @@ pub enum BindingChoice {
 enum Kind {
     Data,
     Boxes,
+    Bmff,
 }
 
 /// A hard binding being embedded: placeholder first, then filled in.
@@ -128,6 +119,7 @@ enum Binding {
         exclusions: usize,
     },
     Boxes(BoxHash),
+    Bmff(BmffHash),
 }
 
 impl Binding {
@@ -149,6 +141,7 @@ impl Binding {
                     .ok_or("unsupported hash")?;
                 Self::Boxes(binding)
             }
+            Kind::Bmff => Self::Bmff(BmffHash::placeholder(ALG).ok_or("unsupported hash")?),
         })
     }
 
@@ -156,12 +149,15 @@ impl Binding {
         match self {
             Self::Data { binding, .. } => binding,
             Self::Boxes(binding) => binding,
+            Self::Bmff(binding) => binding,
         }
     }
 
     /// The hashing that fills in this binding for the output `written` describes,
     /// whose store is `store`: built from the planned layout, before a byte of
-    /// the output exists, so it can be fed as the output is written.
+    /// the output exists, so it can be fed as the output is written. A BMFF hash
+    /// selects boxes by what they hold, so it waits for
+    /// [`task_after_write`](Self::task_after_write).
     fn task(&self, written: &Structure, store: &Item) -> Result<FillTask> {
         let total = written.total_size();
         Ok(match self {
@@ -174,10 +170,22 @@ impl Binding {
                 FillTask::Data(ranges, Box::new(digest))
             }
             Self::Boxes(binding) => {
-                let boxes = written.complete_boxes(Some((store, "C2PA")), "c2pa.after")?;
+                let boxes = written.c2pa_boxes()?;
                 FillTask::Boxes(binding.task(total, &asset_boxes(&boxes)?, Some(ALG))?)
             }
+            Self::Bmff(_) => FillTask::Bmff(None),
         })
+    }
+
+    /// For a BMFF hash, the hashing that fills it in, built from the written
+    /// output's box tree: feed it from `written`, a second read of the output.
+    fn task_after_write<S: Read + Seek>(&self, written: &Asset<S>) -> Result<Option<FillTask>> {
+        let Self::Bmff(binding) = self else {
+            return Ok(None);
+        };
+        let boxes = bmff_boxes(written)?;
+        let task = binding.task(written.total_size(), &boxes, read_bytes(written), Some(ALG))?;
+        Ok(Some(FillTask::Bmff(Some(Box::new(task)))))
     }
 
     /// Fill in the real values from a fully fed [`task`](Self::task); the binding
@@ -189,6 +197,7 @@ impl Binding {
                 binding.update(ranges, hash)?;
             }
             (Self::Boxes(binding), FillTask::Boxes(task)) => binding.apply(task)?,
+            (Self::Bmff(binding), FillTask::Bmff(Some(task))) => binding.apply(*task)?,
             _ => return Err("fill task does not match the binding".into()),
         }
         Ok(())
@@ -200,6 +209,8 @@ impl Binding {
 enum FillTask {
     Data(Vec<HashRange>, Box<RangeDigest>),
     Boxes(BoxHashTask),
+    /// Not built until the output is written; wants nothing until then.
+    Bmff(Option<Box<BmffHashTask>>),
 }
 
 impl Feed for FillTask {
@@ -207,6 +218,7 @@ impl Feed for FillTask {
         match self {
             Self::Data(_, task) => task.need(),
             Self::Boxes(task) => task.need(),
+            Self::Bmff(task) => task.as_ref()?.need(),
         }
     }
 
@@ -214,7 +226,41 @@ impl Feed for FillTask {
         match self {
             Self::Data(_, task) => task.feed(data),
             Self::Boxes(task) => task.feed(data),
+            Self::Bmff(Some(task)) => task.feed(data),
+            Self::Bmff(None) => 0,
         }
+    }
+}
+
+/// `asset`'s box tree, as a BMFF hash takes it. Reads only box headers.
+pub fn bmff_boxes<S: Read + Seek>(asset: &Asset<S>) -> Result<Vec<BmffBox>> {
+    let mut boxes = Vec::new();
+    asset.walk(|node| {
+        let Name::FourCC(name) = node.name else {
+            return Err(asset_io::Error::UnsupportedFeature(
+                "BMFF box without a type",
+            ));
+        };
+        boxes.push(BmffBox {
+            name,
+            range: HashRange {
+                start: node.range.offset(),
+                length: node.range.len(),
+            },
+            depth: node.depth,
+            version: node.version,
+            flags: node.flags,
+        });
+        Ok(())
+    })?;
+    Ok(boxes)
+}
+
+/// Reads of `asset`'s bytes, for the conditions of a BMFF hash's exclusions.
+pub fn read_bytes<S: Read + Seek>(asset: &Asset<S>) -> impl FnMut(HashRange) -> Option<Vec<u8>> {
+    |range| {
+        let range = asset_io::ByteRange::new(range.start, range.length).ok()?;
+        asset.read_range(range).ok()
     }
 }
 
@@ -236,10 +282,14 @@ pub fn asset_boxes(boxes: &[BoxInfo]) -> Result<Vec<AssetBox<'_>>> {
         .collect()
 }
 
-/// Preserve existing manifests and append a freshly signed test manifest.
+/// Sign a copy of `input` with a fresh test manifest. If `input` has a manifest
+/// store, it is the manifest's `parentOf` ingredient: the new store starts as a
+/// copy of its store, preserving every manifest.
 ///
 /// The source is parsed once. The output is never parsed: its layout is the write
-/// plan's, and its hard binding is hashed from the bytes as they are written.
+/// plan's, and its hard binding is hashed from the bytes as they are written. A
+/// BMFF hash is the exception: its exclusions select boxes by what they hold, so
+/// it walks the written output's box headers and reads the output back to hash it.
 /// Publish only after the signed store verifies and reads back from the output.
 ///
 /// An asset in a format asset-io does not know cannot hold a store: it is copied
@@ -250,39 +300,48 @@ pub fn sign(input: &Path, output: &Path, choice: BindingChoice) -> Result<()> {
     if output.try_exists()? || ca.try_exists()? {
         return Err("output or CA file already exists; choose a new output path".into());
     }
-    let (mut source, structure) = match parse(input)? {
-        (source, Ok(structure)) => (source, structure),
-        (source, Err(asset_io::Error::UnsupportedFormat)) => {
-            return sign_detached(source, output, &ca);
-        }
-        (_, Err(e)) => return Err(format!("parse {}: {e}", input.display()).into()),
+    let mut source = File::open(input)?;
+    let extension = input.extension().and_then(|extension| extension.to_str());
+    let mut asset = match Asset::open(&mut source, extension) {
+        Ok(asset) => asset,
+        Err(asset_io::Error::UnsupportedFormat) => return sign_detached(source, output, &ca),
+        Err(e) => return Err(format!("parse {}: {e}", input.display()).into()),
     };
-    // Box hashes are implemented for the containers whose boxes are tested here.
-    // Every other container gets a data hash where asset-io allows one; it
-    // refuses containers that C2PA binds otherwise (ISO BMFF) or whose embedding
-    // rules it does not implement (PDF).
-    let kind = match (structure.container_id(), choice) {
+    // ISO BMFF always gets a BMFF hash, as C2PA requires. Box hashes are
+    // implemented for the containers whose boxes are tested here. Every other
+    // container gets a data hash where asset-io allows one; it refuses
+    // containers whose embedding rules it does not implement (PDF).
+    let kind = match (asset.container_id(), choice) {
+        ("bmff", _) => Kind::Bmff,
         ("jpeg" | "png" | "riff", BindingChoice::Recommended) => Kind::Boxes,
         _ => Kind::Data,
     };
-    let previous = structure.c2pa_store(&mut source)?;
-    if let Some(previous) = &previous {
-        ManifestStore::parse(previous)?;
+    // An input with a manifest store is the parent ingredient, validated against
+    // the input; its store is copied into the new one. Without a store, the
+    // output is signed as a new creation.
+    let mut parent = AssetIngredient::from_asset(&asset, Relationship::ParentOf)?;
+    if let Some(title) = input.file_name().and_then(|name| name.to_str()) {
+        parent = parent.with_title(title);
     }
+    let ingredients = if parent.has_manifest_store() {
+        vec![parent]
+    } else {
+        Vec::new()
+    };
     let signer = TestSigner::new()?;
     // Plan the placement once, so the binding can size a placeholder that its
     // real values fit into: a data hash needs the number of exclusions, a box
     // hash the names of the boxes.
     let probe = DataHash::placeholder(ALG, 0).ok_or("unsupported hash algorithm")?;
-    let probe = signer.build_store(&probe, previous.as_deref())?;
-    let planned = structure.plan(&mut source, &Updates::new().set_c2pa(probe))?;
+    let probe = signer.build_store(&probe, &ingredients)?;
+    let planned = asset.plan(&Updates::new().set_c2pa(probe))?;
     let mut binding = Binding::placeholder(kind, &planned)?;
-    let mut manifest = signer.placeholder(binding.assertion(), previous.as_deref())?;
+    let mut manifest = signer.placeholder(binding.assertion(), &ingredients)?;
 
     // Plan the real write. The planned structure is the output's layout, so the
     // binding's hashing is set up before writing and fed as each byte is written.
     let updates = Updates::new().set_c2pa(manifest.store.clone());
-    let plan = structure.write_plan(&mut source, &updates)?;
+    let plan = asset.write_plan(&updates)?;
     let mut fill = {
         let written = plan.structure();
         // A planned structure carries its store's type: finding it reads nothing.
@@ -294,22 +353,27 @@ pub fn sign(input: &Path, output: &Path, choice: BindingChoice) -> Result<()> {
         fill.feed_at(chunk.offset, chunk.data);
         Ok(())
     };
-    plan.execute(&mut source, temporary.as_file_mut(), &mut sink)?;
-    let written = plan.into_structure();
+    plan.execute(asset.source_mut(), temporary.as_file_mut(), &mut sink)?;
+    let written = Asset::from_parts(plan.into_structure(), temporary.as_file_mut());
+    if let Some(mut task) = binding.task_after_write(&written)? {
+        validation::feed_asset(&mut task, &written)?;
+        fill = task;
+    }
 
     // The binding fills itself in at its placeholder's size; the store and claim
     // are then updated in place around it.
     binding.fill(fill)?;
     signer.complete(&mut manifest, binding.assertion())?;
     let item = written.c2pa_item()?.ok_or("written store is missing")?;
-    written.patch_exact(temporary.as_file_mut(), item, &manifest.store)?;
+    written.patch_exact(item, &manifest.store)?;
 
     // The binding was hashed from the bytes written; check the signed store, and
     // that it is what the output now holds.
     validation::check_store(&manifest.store)?;
-    if written.read_content(temporary.as_file_mut(), item)? != manifest.store {
+    if written.read_content(item)? != manifest.store {
         return Err("signed store did not read back from the output".into());
     }
+    drop(written);
     publish(vec![
         (with_contents(&ca, signer.ca_pem().as_bytes())?, &ca),
         (temporary, output),
@@ -329,7 +393,7 @@ fn sign_detached(mut source: File, output: &Path, ca: &Path) -> Result<()> {
     temporary.as_file_mut().rewind()?;
     let binding = DataHash::from_reader(ALG, temporary.as_file_mut())?;
     let signer = TestSigner::new()?;
-    let store = signer.build_store(&binding, None)?;
+    let store = signer.build_store(&binding, &[])?;
     temporary.as_file_mut().rewind()?;
     validation::validate_detached(&store, temporary.as_file_mut())?;
     publish(vec![

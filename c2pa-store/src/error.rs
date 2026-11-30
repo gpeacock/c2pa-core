@@ -71,6 +71,18 @@ pub enum Error {
     /// (write) An in-place edit would change a box's length, which would move
     /// everything after it.
     SizeChanged,
+    /// An imported manifest has no label.
+    MissingManifestLabel,
+    /// Different manifests share a label, or the new manifest reuses one.
+    ConflictingManifest,
+    /// A parent store was imported after another store; it must come first.
+    ParentNotFirst,
+    /// An ingredient store was merged after the new manifest was started (by
+    /// its first assertion or claim); merge them all first.
+    ManifestAlreadyStarted,
+    /// (write) The system random number generator failed while generating
+    /// an assertion salt.
+    RandomFailed,
 }
 
 impl fmt::Display for Error {
@@ -107,6 +119,13 @@ impl fmt::Display for Error {
             Error::LengthMismatch => "declared embedded-file length didn't match bytes written",
             Error::SizeChanged => {
                 "replacement is not the same length as the box content it replaces"
+            }
+            Error::MissingManifestLabel => "imported manifest has no label",
+            Error::ConflictingManifest => "conflicting manifests share a label",
+            Error::ParentNotFirst => "a parent store must be imported first, and only once",
+            Error::RandomFailed => "random number generation failed",
+            Error::ManifestAlreadyStarted => {
+                "ingredient stores must be merged before the first assertion"
             }
         };
         f.write_str(msg)

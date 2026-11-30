@@ -12,6 +12,210 @@ use c2pa_cbor::cose::{CoseSign1, Label};
 use c2pa_store::ManifestStore;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
+const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>"#;
+
+/// Sign `input` to a new file `name` beside it.
+fn sign_asset(input: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let output = input.with_file_name(name);
+    c2pa_sign_sample::asset::sign(input, &output, Default::default()).unwrap();
+    output
+}
+
+/// Parse an SVG file; the minimal SVGs here need the format hint.
+fn open(path: &std::path::Path) -> asset_io::Asset<std::fs::File> {
+    asset_io::Asset::open(std::fs::File::open(path).unwrap(), Some("svg")).unwrap()
+}
+
+fn active_label(path: &std::path::Path) -> String {
+    let bytes = c2pa_sign_sample::asset::read_store(&open(path)).unwrap();
+    let store = ManifestStore::parse(&bytes).unwrap();
+    store
+        .active_manifest()
+        .unwrap()
+        .label()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn signs_with_validated_parent_and_component_ingredients() {
+    use c2pa_assertions::{Action, Actions, Assertion, DataHash, Ingredient, Relationship};
+    use c2pa_claim::Claim;
+    use c2pa_sign_sample::{AssetIngredient, TestSigner, validation};
+
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().join("base.svg");
+    std::fs::write(&base, SVG).unwrap();
+    let parent = sign_asset(&base, "parent.svg");
+    // The component's history includes the parent's manifest.
+    let component = sign_asset(&parent, "component.svg");
+    let (parent_label, component_label) = (active_label(&parent), active_label(&component));
+
+    // Any seekable stream works: the component is read from memory. Listed out
+    // of order: the parent is still merged first.
+    let in_memory = std::io::Cursor::new(std::fs::read(&component).unwrap());
+    let component = asset_io::Asset::open(in_memory, Some("svg")).unwrap();
+    let ingredients = [
+        AssetIngredient::from_asset(&component, Relationship::ComponentOf)
+            .unwrap()
+            .with_title("component.svg"),
+        AssetIngredient::from_asset(&open(&parent), Relationship::ParentOf)
+            .unwrap()
+            .with_title("parent.svg"),
+    ];
+    let signer = TestSigner::new().unwrap();
+    let binding = DataHash::placeholder("sha256", 0).unwrap();
+    let mut placeholder = signer.placeholder(&binding, &ingredients).unwrap();
+    let before = placeholder.store.len();
+    let mut real_binding = binding.clone();
+    real_binding
+        .update(
+            Vec::new(),
+            c2pa_claim::hash::digest("sha256", b"new asset").unwrap(),
+        )
+        .unwrap();
+    signer.complete(&mut placeholder, &real_binding).unwrap();
+    assert_eq!(placeholder.store.len(), before);
+    validation::check_store(&placeholder.store).expect("signatures and assertion hashes verify");
+
+    let store = ManifestStore::parse(&placeholder.store).unwrap();
+    let labels: Vec<_> = store.manifests().map(|m| m.label().unwrap()).collect();
+    assert_eq!(labels.len(), 3, "the shared parent manifest is kept once");
+    assert_eq!(
+        &labels[..2],
+        &[parent_label.as_str(), component_label.as_str()]
+    );
+
+    let manifest = store.active_manifest().unwrap();
+    let claim = Claim::from_cbor(manifest.claim_cbor().unwrap()).unwrap();
+    let alg = claim.alg.as_deref();
+    let assertion = |label: &str| {
+        let a = manifest
+            .assertions()
+            .unwrap()
+            .find(|a| a.label() == Some(label))
+            .unwrap();
+        a.payload().unwrap().data
+    };
+    let expected = [
+        (
+            Ingredient::LABEL.to_string(),
+            Relationship::ParentOf,
+            "parent.svg",
+            &parent_label,
+        ),
+        (
+            format!("{}__1", Ingredient::LABEL),
+            Relationship::ComponentOf,
+            "component.svg",
+            &component_label,
+        ),
+    ];
+    for (label, relationship, title, manifest_label) in &expected {
+        let ingredient = Ingredient::from_cbor(assertion(label)).unwrap();
+        assert_eq!(ingredient.relationship, *relationship);
+        assert_eq!(ingredient.title.as_deref(), Some(*title));
+        assert_eq!(ingredient.format.as_deref(), Some("image/svg+xml"));
+        let href = ingredient.active_manifest.as_ref().unwrap();
+        assert_eq!(href.url(), format!("self#jumbf=/c2pa/{manifest_label}"));
+        href.verify(&store, &manifest, alg).unwrap();
+        let signature = ingredient.claim_signature.as_ref().unwrap();
+        signature.verify(&store, &manifest, alg).unwrap();
+        let codes = ingredient
+            .validation_results
+            .unwrap()
+            .active_manifest
+            .unwrap();
+        assert!(codes.failure.is_empty(), "{:?}", codes.failure);
+        let success: Vec<_> = codes.success.iter().map(|s| s.code.as_str()).collect();
+        assert_eq!(
+            success,
+            ["claimSignature.validated", "assertion.dataHash.match"]
+        );
+        assert_eq!(codes.success[0].url.as_deref(), Some(signature.url()));
+    }
+
+    let actions = Actions::from_cbor(assertion(Actions::LABEL)).unwrap();
+    let names: Vec<_> = actions.actions.iter().map(|a| a.action.as_str()).collect();
+    assert_eq!(names, [Action::OPENED, Action::PLACED]);
+    for (action, (label, ..)) in actions.actions.iter().zip(&expected) {
+        let href = &action.parameters.as_ref().unwrap().ingredients[0];
+        assert_eq!(href.url(), format!("self#jumbf=c2pa.assertions/{label}"));
+        href.verify(&store, &manifest, alg).unwrap();
+    }
+}
+
+#[test]
+fn ingredients_record_invalid_or_missing_stores() {
+    use c2pa_assertions::{Actions, Assertion, DataHash, Relationship};
+    use c2pa_sign_sample::{AssetIngredient, TestSigner, ingredient_from_asset};
+    use c2pa_store::ManifestStoreBuilder;
+
+    let directory = tempfile::tempdir().unwrap();
+    let plain = directory.path().join("plain.svg");
+    std::fs::write(&plain, SVG).unwrap();
+    let signed = sign_asset(&plain, "signed.svg");
+    // Changing the asset outside its store breaks its data hash.
+    let tampered = directory.path().join("tampered.svg");
+    let bytes = String::from_utf8(std::fs::read(&signed).unwrap()).unwrap();
+    assert!(bytes.contains(r#"height="1""#));
+    std::fs::write(
+        &tampered,
+        bytes.replacen(r#"height="1""#, r#"height="2""#, 1),
+    )
+    .unwrap();
+
+    let mut builder = ManifestStoreBuilder::new(Vec::new(), "urn:c2pa:new").unwrap();
+    let none =
+        ingredient_from_asset(&mut builder, &open(&plain), Relationship::ComponentOf).unwrap();
+    assert_eq!(none.validation_results, None);
+    assert_eq!(none.active_manifest, None);
+
+    let invalid =
+        ingredient_from_asset(&mut builder, &open(&tampered), Relationship::ComponentOf).unwrap();
+    let codes = invalid.validation_results.unwrap().active_manifest.unwrap();
+    assert!(codes.success.is_empty());
+    assert_eq!(codes.failure.len(), 1);
+    assert_eq!(codes.failure[0].code, "general.error");
+    assert!(codes.failure[0].explanation.is_some());
+    // Invalid history is still merged and referenced.
+    let label = active_label(&signed);
+    assert_eq!(
+        invalid.active_manifest.unwrap().url(),
+        format!("self#jumbf=/c2pa/{label}")
+    );
+    // A parent must be merged first.
+    assert!(ingredient_from_asset(&mut builder, &open(&signed), Relationship::ParentOf).is_err());
+    builder.add_claim("c2pa.claim.v2", &[0xa0]).unwrap();
+    let bytes = builder.finish().unwrap();
+    let store = ManifestStore::parse(&bytes).unwrap();
+    let labels: Vec<_> = store.manifests().map(|m| m.label().unwrap()).collect();
+    assert_eq!(labels, [label.as_str(), "urn:c2pa:new"]);
+
+    // Without a parent, the asset is created; components are placed.
+    let signer = TestSigner::new().unwrap();
+    let binding = DataHash::placeholder("sha256", 0).unwrap();
+    let component = AssetIngredient::from_asset(&open(&signed), Relationship::ComponentOf).unwrap();
+    let bytes = signer.build_store(&binding, &[component]).unwrap();
+    let store = ManifestStore::parse(&bytes).unwrap();
+    let manifest = store.active_manifest().unwrap();
+    let actions = manifest
+        .assertions()
+        .unwrap()
+        .find(|a| a.label() == Some(Actions::LABEL))
+        .unwrap();
+    let actions = Actions::from_cbor(actions.payload().unwrap().data).unwrap();
+    let names: Vec<_> = actions.actions.iter().map(|a| a.action.as_str()).collect();
+    assert_eq!(names, ["c2pa.created", "c2pa.placed"]);
+
+    let parent = AssetIngredient::from_asset(&open(&signed), Relationship::ParentOf).unwrap();
+    assert!(
+        signer
+            .build_store(&binding, &[parent.clone(), parent])
+            .is_err()
+    );
+}
+
 /// IANA COSE Header Parameters registry label for `x5chain`.
 const COSE_HEADER_X5CHAIN: i64 = 33;
 
@@ -86,4 +290,75 @@ fn signature_verifies_against_x5chain_public_key() {
     std::fs::remove_file(&asset_path).ok();
     std::fs::remove_file(&sidecar_path).ok();
     std::fs::remove_file(asset_path.with_extension("ca.pem")).ok();
+}
+
+#[test]
+fn ingredients_reference_manifests_with_v1_claims() {
+    use asset_io::{Asset, NullSink, Updates};
+    use c2pa_assertions::Relationship;
+    use c2pa_claim::{GeneratorInfo, HashedUri};
+    use c2pa_sign_sample::AssetIngredient;
+    use c2pa_store::ManifestStoreBuilder;
+    use std::io::Cursor;
+
+    #[derive(serde::Serialize)]
+    struct V1Claim {
+        claim_generator: &'static str,
+        claim_generator_info: Vec<GeneratorInfo>,
+        signature: &'static str,
+        assertions: Vec<HashedUri>,
+        #[serde(rename = "dc:format")]
+        format: &'static str,
+        #[serde(rename = "instanceID")]
+        instance_id: &'static str,
+    }
+
+    // An unsigned store whose only manifest has a v1 claim.
+    let mut builder = ManifestStoreBuilder::new(Vec::new(), "urn:c2pa:v1").unwrap();
+    let hash = builder.add_cbor_assertion("c2pa.actions", &[0xa0]).unwrap();
+    let claim = c2pa_cbor::to_vec_deterministic(&V1Claim {
+        claim_generator: "old_generator/1.0",
+        claim_generator_info: vec![GeneratorInfo::new("old_generator")],
+        signature: "self#jumbf=c2pa.signature",
+        assertions: vec![HashedUri::new(hash.url, Some(hash.alg.into()), &hash.hash)],
+        format: "image/svg+xml",
+        instance_id: "xmp:iid:v1",
+    })
+    .unwrap();
+    builder.add_claim("c2pa.claim", &claim).unwrap();
+    builder.add_signature(&[0x80]).unwrap();
+    let store = builder.finish().unwrap();
+
+    let mut svg = Vec::new();
+    Asset::open(Cursor::new(SVG), Some("svg"))
+        .unwrap()
+        .write(&mut svg, &Updates::new().set_c2pa(store), &mut NullSink)
+        .unwrap();
+    let asset = Asset::open(Cursor::new(svg), Some("svg")).unwrap();
+    let source = AssetIngredient::from_asset(&asset, Relationship::ComponentOf).unwrap();
+    let ingredient = source.ingredient();
+    assert_eq!(
+        ingredient.active_manifest.as_ref().unwrap().url(),
+        "self#jumbf=/c2pa/urn:c2pa:v1"
+    );
+    assert_eq!(ingredient.instance_id.as_deref(), Some("xmp:iid:v1"));
+    // Referenced, though its placeholder signature does not verify.
+    let codes = ingredient
+        .validation_results
+        .clone()
+        .unwrap()
+        .active_manifest
+        .unwrap();
+    assert_eq!(codes.failure.len(), 1);
+
+    let mut builder = ManifestStoreBuilder::new(Vec::new(), "urn:c2pa:new").unwrap();
+    source.add_to(&mut builder).unwrap();
+    builder.add_claim("c2pa.claim.v2", &[0xa0]).unwrap();
+    let merged = builder.finish().unwrap();
+    let labels: Vec<_> = ManifestStore::parse(&merged)
+        .unwrap()
+        .manifests()
+        .map(|m| m.label().unwrap().to_string())
+        .collect();
+    assert_eq!(labels, ["urn:c2pa:v1", "urn:c2pa:new"]);
 }

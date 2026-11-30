@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-description = "C2PA assertions (actions, data hash, box hash) built on c2pa-claim and c2pa_cbor"
+description = "C2PA assertions (actions, ingredients, data, box and BMFF hashes) built on c2pa-claim and c2pa_cbor"
 publish = false
 
 [dependencies]

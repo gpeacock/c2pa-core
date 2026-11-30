@@ -100,7 +100,7 @@ fn plugs_into_a_real_manifest_and_verifies() {
     let mut builder =
         c2pa_store::ManifestStoreBuilder::new(Vec::<u8>::new(), "urn:c2pa:test").unwrap();
     let actions_href = builder
-        .add_cbor_assertion(Actions::LABEL, Some(&[3u8; 16]), &actions_cbor)
+        .add_cbor_assertion(Actions::LABEL, &actions_cbor)
         .unwrap();
 
     let mut claim = Claim::new(

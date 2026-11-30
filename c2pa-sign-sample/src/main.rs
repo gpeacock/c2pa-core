@@ -16,7 +16,7 @@ fn run() -> Result<()> {
     );
     let binding = DataHash::from_reader("sha256", BufReader::new(File::open(&path)?))?;
     let signer = TestSigner::new()?;
-    let bytes = signer.build_store(&binding, None)?;
+    let bytes = signer.build_store(&binding, &[])?;
     let sidecar = path.with_extension("c2pa");
     let ca = path.with_extension("ca.pem");
     std::fs::write(&sidecar, &bytes)?;

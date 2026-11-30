@@ -69,9 +69,10 @@ fn stingy(data: &[u8], format: &str) -> String {
 
 fn blocking(path: &Path) -> String {
     describe((|| {
-        let (mut file, structure) = asset::open(path)?;
-        let store = asset::read_store(&structure, &mut file)?;
-        validation::validate(&store, &mut file, &structure, true)
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        let asset = asset_io::Asset::open(std::fs::File::open(path)?, extension)?;
+        let store = asset::read_store(&asset)?;
+        validation::validate(&store, &asset, true)
     })())
 }
 

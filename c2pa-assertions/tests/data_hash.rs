@@ -77,7 +77,7 @@ fn plugs_into_a_real_manifest_and_verifies() {
     let mut builder =
         c2pa_store::ManifestStoreBuilder::new(Vec::<u8>::new(), "urn:c2pa:test").unwrap();
     let dh_href = builder
-        .add_cbor_assertion(DataHash::LABEL, Some(&[7u8; 16]), &dh_cbor)
+        .add_cbor_assertion(DataHash::LABEL, &dh_cbor)
         .unwrap();
 
     let mut claim = Claim::new(

@@ -2,7 +2,9 @@
 #![cfg(feature = "tokio")]
 
 use std::fs;
+use std::path::Path;
 
+use asset_io::Asset;
 use c2pa_sign_sample::asset::{self, BindingChoice};
 use c2pa_sign_sample::{tokio as c2pa, validation};
 
@@ -15,6 +17,12 @@ fn restart_jpeg() -> Vec<u8> {
         &[0xff, 0xd9],
     ]
     .concat()
+}
+
+/// Parse the file at `path`, falling back on its extension for the format.
+fn open(path: &Path) -> Asset<fs::File> {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    Asset::open(fs::File::open(path).unwrap(), extension).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -32,9 +40,9 @@ async fn tokio_validation_matches_blocking_validation() {
         fs::write(&input, &bytes).unwrap();
         asset::sign(&input, &output, choice).unwrap();
 
-        let (mut file, structure) = asset::open(&output).unwrap();
-        let store = asset::read_store(&structure, &mut file).unwrap();
-        let want = validation::validate(&store, &mut file, &structure, true).unwrap();
+        let structure = open(&output);
+        let store = asset::read_store(&structure).unwrap();
+        let want = validation::validate(&store, &structure, true).unwrap();
 
         let mut file = tokio::fs::File::open(&output).await.unwrap();
         let got = c2pa::validate(&mut file, Some(format)).await.unwrap();
